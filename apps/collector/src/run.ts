@@ -56,7 +56,11 @@ export async function runBatch(source: CollectorSource, store: CollectorStore, o
     let roomSync: SourceSync | undefined;
     let verifiedRoomContent = false;
     const pendingStreams = new Set<CollectionSource>();
-    const unit = (messages: CollectorMessage[], sync?: SourceSync, catalog?: CatalogEntry[]): IngestUnit => ({ catalog, batchId, runId: options.runId, phase: options.phase, statDate, startedAt, member, messages, recordings: [], messageCursor: state?.messageCursor ?? null, recordingCursor: state?.recordingCursor ?? null, totalMembers: members.length, membersCovered, errorCount, ...(sync && !options.checkpoints ? { sync } : {}) });
+    const unit = (messages: CollectorMessage[], sync?: SourceSync, catalog?: CatalogEntry[]): IngestUnit => {
+      const messageCursor = state?.messageCursor ?? null;
+      const recordingCursor = state?.recordingCursor ?? null;
+      return { catalog, batchId, runId: options.runId, phase: options.phase, statDate, startedAt, member, messages, recordings: [], messageCursor, recordingCursor, totalMembers: members.length, membersCovered, errorCount, ...(sync && !options.checkpoints ? { sync } : {}) };
+    };
     const persist = async (messages: CollectorMessage[], sync?: SourceSync, catalog?: CatalogEntry[]) => {
       await store.ingestUnit(unit(messages, sync, catalog));
       if (sync) await options.checkpoints?.write(member.id, sync);
@@ -185,7 +189,7 @@ export async function runBatch(source: CollectorSource, store: CollectorStore, o
               catalogReadError = error instanceof Error ? error : new Error("Catalog verification request failed.");
               // Rotate failed lookups without letting one old item block new
               // discovery. Originals remain private and the source stays failed.
-              await store.ingestUnit(unit([], undefined, pending));
+              await store.ingestUnit({ ...unit([], undefined, pending), touchCatalog: true });
               console.error(JSON.stringify({ event: "catalog_retry_failed", memberId: member.id, source: stream, error: error instanceof Error ? error.message : "Verification failed." }));
             }
           }

@@ -9,6 +9,7 @@ import { videoProjection, videoStatement, readVideo } from "./videos";
 import { readMessages } from "./messages";
 import { publicMessageFilter } from "./archive-pages";
 import { registerMeleeIngest } from "./melee";
+import { createHash } from "node:crypto";
 
 const BatchCompleteSchema = z.object({ completedAt: z.string().max(80), membersCovered: z.number().int().nonnegative(), totalMembers: z.number().int().nonnegative(), errorCount: z.number().int().nonnegative(), errorMessage: z.string().max(2000).nullable().optional() });
 const unavailable = { description: "Collector ingestion is not configured or authorized.", content: { "application/json": { schema: ErrorSchema } } };
@@ -106,20 +107,33 @@ type Member = z.infer<typeof QueryIngestUnitSchema>["member"];
 function memberStatement(db: D1Database, member: Member, now: string) {
   return db.prepare(`INSERT INTO query_members (id, name, pinyin, group_name, team, room_id, channel_id, server_id, live_room_id, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET name = excluded.name, pinyin = COALESCE(excluded.pinyin, query_members.pinyin), group_name = excluded.group_name, team = COALESCE(excluded.team, query_members.team),
-    room_id = COALESCE(excluded.room_id, query_members.room_id), channel_id = COALESCE(excluded.channel_id, query_members.channel_id), server_id = COALESCE(excluded.server_id, query_members.server_id), status = excluded.status, updated_at = excluded.updated_at`)
+    room_id = COALESCE(excluded.room_id, query_members.room_id), channel_id = COALESCE(excluded.channel_id, query_members.channel_id), server_id = COALESCE(excluded.server_id, query_members.server_id), status = excluded.status, updated_at = excluded.updated_at
+    WHERE query_members.name IS NOT excluded.name OR query_members.pinyin IS NOT COALESCE(excluded.pinyin, query_members.pinyin)
+      OR query_members.group_name IS NOT excluded.group_name OR query_members.team IS NOT COALESCE(excluded.team, query_members.team)
+      OR query_members.room_id IS NOT COALESCE(excluded.room_id, query_members.room_id) OR query_members.channel_id IS NOT COALESCE(excluded.channel_id, query_members.channel_id)
+      OR query_members.server_id IS NOT COALESCE(excluded.server_id, query_members.server_id) OR query_members.status IS NOT excluded.status`)
     .bind(member.id, member.name, member.pinyin ?? null, member.groupName, member.team ?? null, member.roomId ?? null, member.channelId ?? null, member.serverId ?? null, member.liveRoomId ?? null, member.status, now);
 }
 
-app.openapi(createRoute({ method: "post", path: "/unit", request: { body: { required: true, content: { "application/json": { schema: QueryIngestUnitSchema } } } }, responses: { 200: { description: "Ingested a text/image page and its source checkpoint atomically.", content: { "application/json": { schema: QueryIngestResponseSchema } } }, 400: unavailable, 401: unavailable, 503: unavailable } }), async c => {
+app.openapi(createRoute({ method: "post", path: "/unit", request: { body: { required: true, content: { "application/json": { schema: QueryIngestUnitSchema } } } }, responses: { 200: { description: "Ingested a text/image page and its source checkpoint atomically.", content: { "application/json": { schema: QueryIngestResponseSchema } } }, 400: unavailable, 401: unavailable, 409: unavailable, 503: unavailable } }), async c => {
   const db = database(c);
   const input = c.req.valid("json");
   const now = new Date().toISOString();
+  const idempotencyKey = input.idempotencyKey;
+  const payloadHash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+  const readReceipt = () => db.prepare("SELECT payload_hash, batch_id, member_id, messages_written, recordings_written FROM query_ingest_receipts WHERE idempotency_key = ?").bind(idempotencyKey).first<{ payload_hash: string; batch_id: string; member_id: string; messages_written: number; recordings_written: number }>();
+  const receipt = idempotencyKey ? await readReceipt() : null;
+  if (receipt) {
+    if (receipt.payload_hash !== payloadHash) return c.json({ ok: false as const, error: { code: "idempotency_conflict", message: "The ingestion unit key was already used with different content." } }, 409);
+    c.header("X-D1-Rows-Written", "0");
+    return c.json({ ok: true as const, data: { batchId: receipt.batch_id, memberId: receipt.member_id, messagesWritten: receipt.messages_written, recordingsWritten: receipt.recordings_written } }, 200);
+  }
   if (input.messages.some(message => (message.author && message.author.id !== message.memberId) || (message.senderId && message.senderId !== message.memberId))) return c.json({ ok: false as const, error: { code: "invalid_author", message: "Message author and sender must match." } }, 400);
   if (input.followerSnapshot && Date.parse(input.followerSnapshot.observedAt) > Date.now() + 300_000) return c.json({ ok: false as const, error: { code: "invalid_snapshot", message: "Follower observation cannot be in the future." } }, 400);
   const statements = [
-    db.prepare("INSERT INTO query_batches (id, stat_date, status, started_at, members_covered, total_members, error_count, counts_tracked, run_id, member_id, phase) VALUES (?, ?, 'running', ?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET members_covered = excluded.members_covered, total_members = excluded.total_members, error_count = excluded.error_count, error_message = NULL").bind(input.batchId, input.statDate, input.startedAt, input.membersCovered, input.totalMembers, input.errorCount, input.runId ?? null, input.member.id, input.phase ?? null),
+    db.prepare("INSERT INTO query_batches (id, stat_date, status, started_at, members_covered, total_members, error_count, counts_tracked, run_id, member_id, phase) VALUES (?, ?, 'running', ?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET members_covered = excluded.members_covered, total_members = excluded.total_members, error_count = excluded.error_count, error_message = NULL WHERE query_batches.members_covered IS NOT excluded.members_covered OR query_batches.total_members IS NOT excluded.total_members OR query_batches.error_count IS NOT excluded.error_count OR query_batches.status IS NOT 'running' OR query_batches.error_message IS NOT NULL").bind(input.batchId, input.statDate, input.startedAt, input.membersCovered, input.totalMembers, input.errorCount, input.runId ?? null, input.member.id, input.phase ?? null),
     memberStatement(db, input.member, now),
-    db.prepare("INSERT INTO query_sync_state (member_id, message_cursor, recording_cursor, updated_at, last_error) VALUES (?, ?, ?, ?, NULL) ON CONFLICT(member_id) DO UPDATE SET message_cursor = excluded.message_cursor, updated_at = excluded.updated_at").bind(input.member.id, input.messageCursor ?? null, input.recordingCursor ?? null, now),
+    db.prepare("INSERT INTO query_sync_state (member_id, message_cursor, recording_cursor, updated_at, last_error) VALUES (?, ?, ?, ?, NULL) ON CONFLICT(member_id) DO UPDATE SET message_cursor = excluded.message_cursor, updated_at = excluded.updated_at WHERE query_sync_state.message_cursor IS NOT excluded.message_cursor").bind(input.member.id, input.messageCursor ?? null, input.recordingCursor ?? null, now),
   ];
   if (input.followerSnapshot) statements.push(db.prepare("INSERT INTO query_follower_snapshots (member_id, observed_at, followers) VALUES (?, ?, ?) ON CONFLICT(member_id, observed_at) DO NOTHING")
     .bind(input.member.id, new Date(input.followerSnapshot.observedAt).toISOString(), input.followerSnapshot.count));
@@ -130,7 +144,13 @@ app.openapi(createRoute({ method: "post", path: "/unit", request: { body: { requ
       ON CONFLICT(id) DO UPDATE SET text = CASE WHEN (query_messages.source_flags & 8) != 0 AND (excluded.source_flags & 8) = 0 THEN query_messages.text ELSE COALESCE(excluded.text, query_messages.text) END, question = COALESCE(excluded.question, query_messages.question), answer = COALESCE(excluded.answer, query_messages.answer),
       source_flags = query_messages.source_flags | excluded.source_flags,
       kind = CASE WHEN excluded.parse_status = 'parsed' THEN excluded.kind ELSE query_messages.kind END,
-      parse_status = CASE WHEN query_messages.parse_status = 'parsed' THEN 'parsed' ELSE excluded.parse_status END`)
+      parse_status = CASE WHEN query_messages.parse_status = 'parsed' THEN 'parsed' ELSE excluded.parse_status END
+      WHERE query_messages.text IS NOT (CASE WHEN (query_messages.source_flags & 8) != 0 AND (excluded.source_flags & 8) = 0 THEN query_messages.text ELSE COALESCE(excluded.text, query_messages.text) END)
+        OR query_messages.question IS NOT COALESCE(excluded.question, query_messages.question)
+        OR query_messages.answer IS NOT COALESCE(excluded.answer, query_messages.answer)
+        OR query_messages.source_flags IS NOT (query_messages.source_flags | excluded.source_flags)
+        OR query_messages.kind IS NOT (CASE WHEN excluded.parse_status = 'parsed' THEN excluded.kind ELSE query_messages.kind END)
+        OR query_messages.parse_status IS NOT (CASE WHEN query_messages.parse_status = 'parsed' THEN 'parsed' ELSE excluded.parse_status END)`)
       .bind(message.id, message.memberId, message.occurredAt, message.type, message.text ?? null, message.senderId ?? null, message.senderName ?? null, message.senderType ?? null, message.sourceJson ?? null, message.roomOwnerId ?? input.member.id, message.roomId ?? null, message.kind, message.question ?? null, message.answer ?? null, message.source, message.sourceFlags, message.parseStatus));
     for (const [position, image] of message.images.entries()) {
       statements.push(imageStatement(db, image, now));
@@ -147,9 +167,15 @@ app.openapi(createRoute({ method: "post", path: "/unit", request: { body: { requ
       WHEN excluded.status = 'resolved' THEN excluded.raw_json
       WHEN json_extract(CASE WHEN json_valid(query_catalog.raw_json) THEN query_catalog.raw_json ELSE '{}' END, '$.format') = 'pocket48-album-lookup-v1'
         AND json_extract(CASE WHEN json_valid(excluded.raw_json) THEN excluded.raw_json ELSE '{}' END, '$.format') IS NOT 'pocket48-album-lookup-v1' THEN query_catalog.raw_json
-      ELSE excluded.raw_json END, updated_at = excluded.updated_at`)
-    .bind(input.member.id, entry.id, entry.source, entry.rawJson, entry.status, now));
-  if (input.sync) statements.push(db.prepare("INSERT INTO query_source_sync (member_id, source, state_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(member_id, source) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at").bind(input.member.id, input.sync.source, JSON.stringify(input.sync), now));
+      ELSE excluded.raw_json END, updated_at = excluded.updated_at
+    WHERE query_catalog.status IS NOT (CASE WHEN query_catalog.status = 'resolved' THEN 'resolved' ELSE excluded.status END)
+      OR query_catalog.raw_json IS NOT (CASE WHEN query_catalog.status = 'resolved' THEN query_catalog.raw_json
+        WHEN excluded.status = 'resolved' THEN excluded.raw_json
+        WHEN json_extract(CASE WHEN json_valid(query_catalog.raw_json) THEN query_catalog.raw_json ELSE '{}' END, '$.format') = 'pocket48-album-lookup-v1'
+          AND json_extract(CASE WHEN json_valid(excluded.raw_json) THEN excluded.raw_json ELSE '{}' END, '$.format') IS NOT 'pocket48-album-lookup-v1' THEN query_catalog.raw_json
+        ELSE excluded.raw_json END) OR (? = 1 AND query_catalog.status = 'pending')`)
+    .bind(input.member.id, entry.id, entry.source, entry.rawJson, entry.status, now, input.touchCatalog ? 1 : 0));
+  if (input.sync) statements.push(db.prepare("INSERT INTO query_source_sync (member_id, source, state_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(member_id, source) DO UPDATE SET state_json = excluded.state_json, updated_at = excluded.updated_at WHERE query_source_sync.state_json IS NOT excluded.state_json").bind(input.member.id, input.sync.source, JSON.stringify(input.sync), now));
   // Uploads and transport retries can ingest the same page repeatedly. Keep
   // unique batch contents in the same transaction as the content/checkpoint.
   const items = input.messages.filter(message => message.parseStatus === "parsed" && ["text", "image", "video", "reply", "post"].includes(message.kind))
@@ -161,7 +187,19 @@ app.openapi(createRoute({ method: "post", path: "/unit", request: { body: { requ
   if (items.length) statements.push(db.prepare(`INSERT INTO query_batch_items (batch_id, kind, item_id)
     SELECT ?, json_extract(value, '$.kind'), json_extract(value, '$.id') FROM json_each(?) WHERE true
     ON CONFLICT(batch_id, kind, item_id) DO NOTHING`).bind(input.batchId, JSON.stringify(items)));
-  await db.batch(statements);
+  if (idempotencyKey) statements.push(db.prepare("INSERT INTO query_ingest_receipts (idempotency_key, payload_hash, batch_id, member_id, messages_written, recordings_written, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").bind(idempotencyKey, payloadHash, input.batchId, input.member.id, input.messages.length, 0, now));
+  try {
+    const results = await db.batch(statements);
+    c.header("X-D1-Rows-Written", String(results.reduce((total, result) => total + (result.meta?.rows_written ?? 0), 0)));
+  } catch (error) {
+    // Concurrent replays can race after the initial read. D1 batch is atomic;
+    // only return success if the winning transaction committed the same input.
+    const committed = idempotencyKey ? await readReceipt() : null;
+    if (!committed) throw error;
+    if (committed.payload_hash !== payloadHash) return c.json({ ok: false as const, error: { code: "idempotency_conflict", message: "The ingestion unit key was already used with different content." } }, 409);
+    c.header("X-D1-Rows-Written", "0");
+    return c.json({ ok: true as const, data: { batchId: committed.batch_id, memberId: committed.member_id, messagesWritten: committed.messages_written, recordingsWritten: committed.recordings_written } }, 200);
+  }
   return c.json({ ok: true as const, data: { batchId: input.batchId, memberId: input.member.id, messagesWritten: input.messages.length, recordingsWritten: 0 } }, 200);
 });
 

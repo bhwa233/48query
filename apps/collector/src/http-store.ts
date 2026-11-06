@@ -3,7 +3,7 @@ import { CollectorStoreError, SourceVerificationPending } from "./types";
 import type { ImageAttachment, VideoAttachment, CatalogEntry, CollectorProgress, CollectorRun, MeleePage, MeleeProgress, MediaRetryProgress } from "@starter/shared";
 import { object, parsePocketJson, timestamp } from "./pocket48-content";
 import type { CollectionBudget } from "./budget";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 type ApiResponse<T> = { ok: true; data: T } | { ok: false; error: { code: string; message: string } };
 
@@ -136,9 +136,16 @@ export class HttpIngestStore implements CollectorStore {
     // Authenticated content ingestion allows long text and multi-image messages;
     // bound UTF-8 bytes and page arrays, preserving the previous sync checkpoint.
     // Partition this transport payload here; source pagination stays intact.
+    const withPartKey = (part: IngestUnit): IngestUnit => {
+      const { idempotencyKey: _key, ...payload } = part;
+      // Empty units already consist of guarded state upserts; do not add a
+      // receipt write for polling/heartbeat-only requests.
+      if (!part.messages.length && !(part.catalog?.length ?? 0)) return payload;
+      return { ...payload, idempotencyKey: createHash("sha256").update(JSON.stringify(payload)).digest("hex") };
+    };
     const fits = (part: IngestUnit) => part.messages.length <= 25 && part.recordings.length === 0 && (part.catalog?.length ?? 0) <= 50 && Buffer.byteLength(JSON.stringify(part), "utf8") <= 131_072;
     if (fits(unit)) {
-      await this.request(`/api/query/ingest/unit`, { method: "POST", body: JSON.stringify(unit) });
+      await this.request(`/api/query/ingest/unit`, { method: "POST", body: JSON.stringify(withPartKey(unit)) });
       return;
     }
     const state = await this.getSyncState(unit.member.id);
@@ -176,7 +183,7 @@ export class HttpIngestStore implements CollectorStore {
     for (const [index, current] of parts.entries()) {
       // Earlier chunks retain the previous page's cursors. If any write fails,
       // retry the page: ingestion upserts IDs, so already-written items are safe.
-      const part = index === parts.length - 1 ? current : { ...current, ...checkpoint, sync: undefined };
+      const part = withPartKey(index === parts.length - 1 ? current : { ...current, ...checkpoint, sync: undefined });
       await this.request(`/api/query/ingest/unit`, { method: "POST", body: JSON.stringify(part) });
     }
   }

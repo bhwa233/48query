@@ -122,6 +122,16 @@ export const queryBatchItems = sqliteTable("query_batch_items", {
   itemId: text("item_id").notNull(),
 }, table => [primaryKey({ columns: [table.batchId, table.kind, table.itemId] })]);
 
+export const queryIngestReceipts = sqliteTable("query_ingest_receipts", {
+  idempotencyKey: text("idempotency_key").primaryKey(),
+  payloadHash: text("payload_hash").notNull(),
+  batchId: text("batch_id").notNull(),
+  memberId: text("member_id").notNull(),
+  messagesWritten: integer("messages_written").notNull().default(0),
+  recordingsWritten: integer("recordings_written").notNull().default(0),
+  createdAt: text("created_at").notNull(),
+});
+
 export const querySyncState = sqliteTable("query_sync_state", {
   memberId: text("member_id").primaryKey(),
   messageCursor: text("message_cursor"),

@@ -235,6 +235,19 @@ try {
   const ingest = await request(origin, "/api/query/ingest/unit", 200, ingestOptions);
   assert.equal(ingest.json().data.messagesWritten, 2);
   assert.equal(ingest.response.headers.get("Cache-Control"), "no-store");
+  const unchanged = await request(origin, "/api/query/ingest/unit", 200, ingestOptions);
+  assert.equal(unchanged.response.headers.get("X-D1-Rows-Written"), "0", "Unchanged messages and attachments must not produce D1 row writes");
+  // A response can be lost after commit. Concurrent retries must return the
+  // committed result, while a different body cannot reuse the operation key.
+  const replay = { ...ingestUnit, idempotencyKey: "smoke-replay-key" };
+  const replayOptions = runOptions(replay);
+  const replays = await Promise.all([
+    request(origin, "/api/query/ingest/unit", 200, replayOptions),
+    request(origin, "/api/query/ingest/unit", 200, replayOptions),
+  ]);
+  assert.deepEqual(replays[0].json().data, replays[1].json().data);
+  assert.ok(replays.some(result => result.response.headers.get("X-D1-Rows-Written") === "0"), "At least one concurrent retry must avoid all D1 writes");
+  await request(origin, "/api/query/ingest/unit", 409, runOptions({ ...replay, errorCount: 1 }));
   await request(origin, "/api/query/ingest/unit", 400, { ...ingestOptions, body: JSON.stringify({ ...ingestUnit, recordings: [{ id: "excluded-recording" }] }) });
   const imageOptions = { headers: { "X-Ingest-Key": "test-ingest-key" } };
   // A killed runner must resume scoped cursors from D1. A stale writer cannot

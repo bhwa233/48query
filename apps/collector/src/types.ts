@@ -85,6 +85,7 @@ export interface CollectorSource {
 
 export type IngestUnit = {
   batchId: string;
+  idempotencyKey?: string;
   runId?: string;
   phase?: "incremental" | "history";
   statDate: string;
@@ -100,6 +101,7 @@ export type IngestUnit = {
   errorCount: number;
   sync?: SourceSync;
   catalog?: CatalogEntry[];
+  touchCatalog?: boolean;
 };
 
 export interface CollectorStore {
