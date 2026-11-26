@@ -58,7 +58,7 @@ test("group startup reuses saved progress only for a roster HTTP 502 and can ref
     assert.ok(skipped.stdout.split("\n").some(line => line.startsWith("{") && JSON.parse(line).event === "group_roster_skipped"));
     const saved = JSON.parse(await readFile(statePath, "utf8")) as GroupProgress;
     assert.deepEqual({ ...saved, rosterFailures: undefined, updatedAt: previous.updatedAt }, { ...previous, rosterFailures: undefined }, "A skipped refresh must preserve identities, checkpoints and the last successful roster timestamp");
-    await assert.rejects(launch(401), /Roster request failed \(HTTP 401\)/);
+    await assert.rejects(launch(401), /Roster request failed \(HTTP 401, official source\)/);
     await assert.rejects(launch(200, true), /Invalid official roster/);
     assert.deepEqual(JSON.parse(await readFile(statePath, "utf8")), saved, "Other failures must not replace the saved progress");
     await launch(200);
@@ -66,7 +66,7 @@ test("group startup reuses saved progress only for a roster HTTP 502 and can ref
     assert.deepEqual(refreshed.entries.find(entry => entry.member?.id === "11")?.sources, previous.entries[0]?.sources);
     assert.ok(refreshed.entries.some(entry => entry.candidate.name === "New member"), "The next run must retry roster refresh");
     await rm(statePath);
-    await assert.rejects(launch(502), /Roster request failed \(HTTP 502\)/, "Without saved members a gateway error must not create an empty successful run");
+    await assert.rejects(launch(502), /Roster request failed \(HTTP 502, official source\)/, "Without saved members a gateway error must not create an empty successful run");
     await assert.rejects(readFile(statePath), { code: "ENOENT" });
   } finally { await rm(temporary, { recursive: true, force: true }); }
 });

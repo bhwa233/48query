@@ -75,7 +75,12 @@ export class HttpIngestStore implements CollectorStore {
         }
         throw new CollectorStoreError(`Invalid ingest response (HTTP ${response.status}).`);
       }
-      if (!response.ok || !payload.ok) throw new CollectorStoreError(payload.ok ? `Ingest request failed: ${response.status}` : `${payload.error.code}: ${payload.error.message}`);
+      if (!response.ok || !payload.ok) {
+        const rawId = response.headers.get("x-request-id") ?? response.headers.get("cf-ray") ?? "";
+        const requestId = /^[a-zA-Z0-9-]{1,80}$/.test(rawId) ? `, requestId=${rawId}` : "";
+        const message = payload.ok ? "Ingest request failed" : `${payload.error.code}: ${payload.error.message}`;
+        throw new CollectorStoreError(`${message} (${path.split("?")[0]}, HTTP ${response.status}${requestId})`);
+      }
       return (envelope ? payload : payload.data) as T;
     }
     throw new Error("Ingest request attempts exhausted.");

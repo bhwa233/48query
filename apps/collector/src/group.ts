@@ -304,6 +304,9 @@ try {
   // A bounded batch can succeed with remaining work; actual request/write errors fail.
   if (!manifestOnly && failures > 0) process.exitCode = 1;
   finished = true;
+} catch (error) {
+  console.error(JSON.stringify({ event: "collector_run_failed", runId: invocationId, error: error instanceof Error ? error.message : String(error) }));
+  throw error;
 } finally {
   try {
     const health = collectorHealth(reportEntries());
@@ -317,6 +320,9 @@ try {
     }
     if (monitorRun && monitorStore) await monitorStore.saveRun({ ...monitorRun, completedAt: new Date().toISOString(),
       status: monitorRun.status === "running" ? "failed" : monitorRun.status,
-      errorCount: monitorRun.status === "running" ? Math.max(1, failures) : failures });
+      errorCount: monitorRun.status === "running" ? Math.max(1, failures) : failures }).catch((error: unknown) => {
+      process.exitCode = 1;
+      console.error(JSON.stringify({ event: "collector_run_finalize_failed", runId: invocationId, error: error instanceof Error ? error.message : String(error) }));
+    });
   } finally { await unlink(lockPath); }
 }

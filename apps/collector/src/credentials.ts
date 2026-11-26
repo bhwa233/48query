@@ -23,5 +23,8 @@ export async function loadProductionCredential() {
   const token = typeof data?.token === "string" ? data.token.trim() : "";
   const deviceId = typeof data?.deviceId === "string" ? data.deviceId.trim() : "";
   if (!token || !deviceId) throw new Error("Collector credential endpoint returned an invalid credential.");
+  const version = typeof data?.version === "string" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(data.version) ? data.version : null;
+  const timestamp = typeof data?.updatedAt === "string" ? Date.parse(data.updatedAt) : NaN;
+  console.log(JSON.stringify({ event: "collector_credential_loaded", source: "pocket48", version, updatedAt: Number.isFinite(timestamp) ? new Date(timestamp).toISOString() : null }));
   return { token, deviceId };
 }

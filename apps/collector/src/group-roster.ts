@@ -31,25 +31,25 @@ export async function readHistoricalDirectory(options: { url?: string; fetchImpl
 }
 
 export async function readGroupRoster(options: { directoryUrl?: string; historicalUrl?: string } = {}) {
-  const read = async (url: string): Promise<unknown> => {
+  const read = async (url: string, source: string): Promise<unknown> => {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
         if (response.status === 429 || response.status >= 500) {
           await response.body?.cancel();
-          throw new SourceRequestSkipped(`Roster request failed (HTTP ${response.status}).`);
+          throw new SourceRequestSkipped(`Roster request failed (HTTP ${response.status}, ${source} source).`);
         }
-        if (!response.ok) throw new Error(`Roster request failed (HTTP ${response.status}).`);
+        if (!response.ok) throw new Error(`Roster request failed (HTTP ${response.status}, ${source} source).`);
         return await response.json() as unknown;
       } catch (error) {
         if (!(error instanceof SourceRequestSkipped || error instanceof TypeError || error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name))) throw error;
-        if (attempt === 2) throw error instanceof SourceRequestSkipped ? error : new SourceRequestSkipped("Roster connection attempts exhausted.");
+        if (attempt === 2) throw error instanceof SourceRequestSkipped ? error : new SourceRequestSkipped(`${source} roster connection attempts exhausted.`);
         await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
       }
     }
     throw new Error("Roster request attempts exhausted.");
   };
-  const [official, community, historical] = await Promise.all([read(OFFICIAL_ROSTER_URL), read(options.directoryUrl ?? COMMUNITY_DIRECTORY_URL), readHistoricalDirectory({ url: options.historicalUrl })]);
+  const [official, community, historical] = await Promise.all([read(OFFICIAL_ROSTER_URL, "official"), read(options.directoryUrl ?? COMMUNITY_DIRECTORY_URL, "community"), readHistoricalDirectory({ url: options.historicalUrl })]);
   return buildGroupRoster(official, community, historical);
 }
 

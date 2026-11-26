@@ -24,11 +24,22 @@ app.use("*", async (c, next) => {
   await next();
 });
 app.onError((error, c) => {
+  const requestId = c.req.header("cf-ray") ?? crypto.randomUUID();
+  c.header("X-Request-Id", requestId);
+  const detail = `${error.message} ${error.cause instanceof Error ? error.cause.message : ""}`;
+  // Log a bounded classification. SQL errors can include statement parameters.
+  const databaseError = /no such (?:table|column)|has no column named/i.test(detail) ? "schema"
+    : /SQLITE_FULL|database or disk is full|storage limit/i.test(detail) ? "storage_limit"
+    : /quota|daily.*limit|limit.*exceeded/i.test(detail) ? "quota"
+    : /SQLITE_CONSTRAINT|constraint failed/i.test(detail) ? "constraint"
+    : /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(detail) ? "locked"
+    : /timeout|timed out|overloaded/i.test(detail) ? "unavailable"
+    : /\bD1_ERROR\b/i.test(detail) ? "d1_error" : "unknown";
+  console.error(JSON.stringify({ event: "ingest_failed", requestId, route: c.req.routePath, name: error.name, databaseError }));
   if (/(?:no such table:.*query_collector_runs|(?:no such column:|has no column named).*run_id)/.test(`${error.message} ${error.cause instanceof Error ? error.cause.message : ""}`)) return c.json({ ok: false as const, error: { code: "collector_runs_not_configured", message: "Apply the collector runs migration before collecting task summaries." } }, 503);
   if (/no such table:.*query_(?:melee_|follower_snapshots)/.test(`${error.message} ${error.cause instanceof Error ? error.cause.message : ""}`)) return c.json({ ok: false as const, error: { code: "ranking_storage_not_configured", message: "Apply the ranking migrations before collecting fans or weekly rankings." } }, 503);
   if (/no such table:.*query_collector_progress/.test(`${error.message} ${error.cause instanceof Error ? error.cause.message : ""}`)) return c.json({ ok: false as const, error: { code: "collector_progress_not_configured", message: "Apply the collector progress migration before enabling scheduled collection." } }, 503);
   if (error instanceof HTTPException) return c.json({ ok: false, error: { code: "http_error", message: error.message } }, error.status);
-  console.error(JSON.stringify({ event: "ingest_failed", name: error.name }));
   return c.json({ ok: false, error: { code: "internal_error", message: "Unexpected ingestion error." } }, 500);
 });
 function database(c: { env: AppEnv["Bindings"] }) { if (!c.env.APP_DB) throw new Error("APP_DB binding is missing"); return c.env.APP_DB; }
