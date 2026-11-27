@@ -58,10 +58,24 @@ app.openapi(createRoute({ method: "get", path: "/progress", request: { query: z.
   const { since: rawSince, after, limit } = c.req.valid("query");
   const since = new Date(rawSince).toISOString();
   const rows = await database(c).prepare(`SELECT member_id, revision, state_json,
-    EXISTS (SELECT 1 FROM query_messages q WHERE q.member_id = p.member_id AND q.occurred_at >= p.since AND ${publicMessageFilter}) AS has_content
+    CASE WHEN json_valid(p.state_json) THEN
+      CASE WHEN EXISTS (
+        SELECT 1 FROM json_each(p.state_json, '$.sources') source
+        WHERE CASE WHEN source.type = 'object' THEN json_type(source.value, '$.emptyCheckedAt') = 'text' ELSE 0 END
+      ) THEN EXISTS (
+        SELECT 1 FROM query_messages q WHERE q.member_id = p.member_id AND q.occurred_at >= p.since AND ${publicMessageFilter}
+      ) ELSE 0 END
+    ELSE 0 END AS has_content
     FROM query_collector_progress p WHERE since = ? AND member_id NOT LIKE '@media/%' AND member_id > ? ORDER BY member_id LIMIT ?`).bind(since, after ?? "", limit + 1).all<{ member_id: string; revision: number; state_json: string; has_content: number }>();
   const data = rows.results.slice(0, limit).map(row => {
-    const value = CollectorProgressSchema.parse({ ...JSON.parse(row.state_json), revision: row.revision });
+    let value: z.infer<typeof CollectorProgressSchema>;
+    try {
+      value = CollectorProgressSchema.parse({ ...JSON.parse(row.state_json), revision: row.revision });
+    } catch (error) {
+      console.error(JSON.stringify({ event: "collector_progress_invalid", requestId: c.req.header("cf-ray") ?? null,
+        memberId: row.member_id, revision: row.revision, name: error instanceof Error ? error.name : "unknown" }));
+      throw error;
+    }
     // Content found by another invocation immediately cancels an empty-member
     // cooldown. The stored revision still protects the next checkpoint write.
     if (row.has_content) value.sources = value.sources.map(sync => ({ ...sync, emptyCheckedAt: null }));
