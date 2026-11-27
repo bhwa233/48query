@@ -78,8 +78,10 @@ export class HttpIngestStore implements CollectorStore {
       if (!response.ok || !payload.ok) {
         const rawId = response.headers.get("x-request-id") ?? response.headers.get("cf-ray") ?? "";
         const requestId = /^[a-zA-Z0-9-]{1,80}$/.test(rawId) ? `, requestId=${rawId}` : "";
+        const rawClass = response.headers.get("x-ingest-error-class") ?? "";
+        const errorClass = /^[a-z_]{1,40}$/.test(rawClass) ? `, errorClass=${rawClass}` : "";
         const message = payload.ok ? "Ingest request failed" : `${payload.error.code}: ${payload.error.message}`;
-        throw new CollectorStoreError(`${message} (${path.split("?")[0]}, HTTP ${response.status}${requestId})`);
+        throw new CollectorStoreError(`${message} (${path.split("?")[0]}, HTTP ${response.status}${requestId}${errorClass})`);
       }
       return (envelope ? payload : payload.data) as T;
     }

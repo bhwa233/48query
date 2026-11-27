@@ -23,18 +23,22 @@ app.use("*", async (c, next) => {
   if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return c.json({ ok: false, error: { code: "unauthorized", message: "Invalid ingestion key." } }, 401);
   await next();
 });
+class InvalidCollectorProgress extends Error {}
+
 app.onError((error, c) => {
   const requestId = c.req.header("cf-ray") ?? crypto.randomUUID();
   c.header("X-Request-Id", requestId);
   const detail = `${error.message} ${error.cause instanceof Error ? error.cause.message : ""}`;
   // Log a bounded classification. SQL errors can include statement parameters.
-  const databaseError = /no such (?:table|column)|has no column named/i.test(detail) ? "schema"
+  const databaseError = error instanceof InvalidCollectorProgress ? "invalid_checkpoint"
+    : /no such (?:table|column)|has no column named/i.test(detail) ? "schema"
     : /SQLITE_FULL|database or disk is full|storage limit/i.test(detail) ? "storage_limit"
     : /quota|daily.*limit|limit.*exceeded/i.test(detail) ? "quota"
     : /SQLITE_CONSTRAINT|constraint failed/i.test(detail) ? "constraint"
     : /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(detail) ? "locked"
     : /timeout|timed out|overloaded/i.test(detail) ? "unavailable"
     : /\bD1_ERROR\b/i.test(detail) ? "d1_error" : "unknown";
+  c.header("X-Ingest-Error-Class", databaseError);
   console.error(JSON.stringify({ event: "ingest_failed", requestId, route: c.req.routePath, name: error.name, databaseError }));
   if (/(?:no such table:.*query_collector_runs|(?:no such column:|has no column named).*run_id)/.test(`${error.message} ${error.cause instanceof Error ? error.cause.message : ""}`)) return c.json({ ok: false as const, error: { code: "collector_runs_not_configured", message: "Apply the collector runs migration before collecting task summaries." } }, 503);
   if (/no such table:.*query_(?:melee_|follower_snapshots)/.test(`${error.message} ${error.cause instanceof Error ? error.cause.message : ""}`)) return c.json({ ok: false as const, error: { code: "ranking_storage_not_configured", message: "Apply the ranking migrations before collecting fans or weekly rankings." } }, 503);
@@ -74,7 +78,7 @@ app.openapi(createRoute({ method: "get", path: "/progress", request: { query: z.
     } catch (error) {
       console.error(JSON.stringify({ event: "collector_progress_invalid", requestId: c.req.header("cf-ray") ?? null,
         memberId: row.member_id, revision: row.revision, name: error instanceof Error ? error.name : "unknown" }));
-      throw error;
+      throw new InvalidCollectorProgress("Stored collector progress is invalid.");
     }
     // Content found by another invocation immediately cancels an empty-member
     // cooldown. The stored revision still protects the next checkpoint write.
