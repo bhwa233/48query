@@ -170,7 +170,8 @@ jobs:
           retention-days: 30
   media:
     name: Retry verified media
-    if: inputs.dry_run != true && (inputs.member_scope || vars.COLLECTOR_MEMBER_SCOPE || 'followed') == 'all' && !inputs.member_id
+    needs: collect
+    if: "!cancelled() && inputs.dry_run != true && inputs.defer_media != true && (inputs.member_scope || vars.COLLECTOR_MEMBER_SCOPE || 'followed') == 'all' && !inputs.member_id"
     runs-on: ubuntu-latest
     timeout-minutes: 25
     environment: production
