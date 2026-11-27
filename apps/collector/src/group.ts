@@ -188,7 +188,9 @@ try {
     catch (error) { if (!budget.stopped) throw error; }
     // A reserved allowance inside runBatch cannot reach members at the back of
     // the normal queue. Drain due probes first, using the existing global cap.
+    const historyPages = Number(process.env.COLLECTOR_HISTORY_PAGES ?? 1);
     for (const phase of ["recovery", "incremental", "history"] as const) {
+      if (phase === "history" && historyPages === 0) continue;
       if (phase === "incremental" && collect) {
         activeBudget = budget.slice(180);
         const melee = await collectMelee(source, remoteStore, activeBudget);
@@ -248,7 +250,7 @@ try {
             const result = await runBatch(singleSource, store, { maxPagesPerMember: phase === "recovery" ? 1 : Number(process.env.COLLECTOR_MAX_PAGES ?? 1),
               runId: invocationId, recovery, recoveryOnly: phase === "recovery", phase: phase === "history" ? "history" : "incremental", batchId: monitorRun ? `${monitorRun.id}:${phase}:${member.id}` : undefined,
               since, checkpoints, budget: activeBudget, historyOnly: phase === "history", retrySkipped,
-              maxHistoryPagesPerMember: phase === "history" ? Number(process.env.COLLECTOR_HISTORY_PAGES ?? 1) : 0,
+              maxHistoryPagesPerMember: phase === "history" ? historyPages : 0,
               catalogRetryLimit: phase === "history" ? 2 : 0 });
             failures += result.errorCount;
             pagesCommitted += result.pagesCommitted;
