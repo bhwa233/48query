@@ -18,7 +18,7 @@
     "deploy:db": "wrangler deploy --config wrangler.d1.jsonc"
   },
   "dependencies": {
-    "hono": "4.13.13",
+    "hono": "4.13.16",
     "@hono/zod-openapi": "1.6.3",
     "@scalar/hono-api-reference": "0.12.13",
     "zod": "4.6.7",

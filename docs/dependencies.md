@@ -6,6 +6,10 @@ Node 与 `@types/node` 均固定在 24 系列；pnpm 保留 12 系列。Drizzle 
 
 ## 安全修复
 
+2026-11-30：将 Hono 从 4.13.13 升至 4.13.16、Next.js 从 16.4.2 升至 16.4.5，处理远程 CI 审计报告的 12 条公告。Hono 同时通过 `hono@<4.13.16` override 统一共享包自动安装的旧 peer 版本，避免只升级 API 后锁文件仍残留 4.13.13。保持现有 React、Vinext 与 Cloudflare 工具组版本；不增加审计忽略项。
+
+修复范围见 [Hono 安全公告](https://github.com/advisories/GHSA-4m76-xfj5-7975)与 [Next.js 安全发布](https://nextjs.org/blog/november-2026-security-release)。
+
 原始锁文件命中 44 条 npm 安全公告。升级直接依赖后，还为上游的旧间接版本范围增加了以下 pnpm overrides：
 
 - `@esbuild-kit/core-utils>esbuild`：0.25.12，修复旧 esbuild 开发服务公告；实际使用 Drizzle 生成器验证兼容性。

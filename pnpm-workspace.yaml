@@ -12,6 +12,7 @@ allowBuilds:
 
 # Security fixes for upstream packages with stale transitive ranges.
 overrides:
+  'hono@<4.13.16': 4.13.16
   '@esbuild-kit/core-utils>esbuild': 0.25.12
   postcss: 8.5.30
   'fflate@<0.7.5': 0.7.5

@@ -1,5 +1,9 @@
 # Changelog
 
+## 2026-11-30
+
+- 升级 Hono 至 4.13.16、Next.js 至 16.4.5，并统一 Hono 间接依赖，修复阻断 CI 的依赖安全公告。
+
 ## 0.1.0 — 2026-10-18
 
 - 从 SparkHub 提取可独立运行的 Web、可选 Hono API 与 D1 模板，保留来源 commit。
