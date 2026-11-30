@@ -9,11 +9,28 @@ import { collectorHealth } from "../../apps/collector/src/collector-report";
 import { retryMedia } from "../../apps/collector/src/media-retry";
 import type { MediaRetryProgress, VideoAttachment } from "../../packages/shared";
 import { groupWork, type GroupEntry } from "../../apps/collector/src/group-progress";
+import { recordSourceIssue } from "../../apps/collector/src/source-health";
 
 const member = { id: "1", name: "Owner", groupName: "SNH48" };
 const checkpoint = (source: SourceSync["source"] = "posts"): SourceSync => ({ source, historyCursor: "older", historyDone: false,
   latestAt: "2026-10-22T00:00:00.000Z", latestIds: ["latest"], incrementalCursor: null, pendingLatestAt: null, pendingLatestIds: [],
   status: "ok", lastError: null, lastSuccessAt: null, lastNonemptyAt: null });
+
+test("protocol faults clear after two recovery failures without deleting checkpoints or manual pauses", () => {
+  const initial = recordSourceIssue(checkpoint(), new Error("Invalid upstream payload"), "initial");
+  const first = recordSourceIssue(initial, new Error("Invalid upstream payload"), "retry-1");
+  assert.equal(first.recoveryAttempt, 1);
+  assert.equal(recordSourceIssue(first, new Error("Invalid upstream payload"), "retry-1").recoveryAttempt, 1);
+  const cleared = recordSourceIssue(first, new Error("Invalid upstream payload"), "retry-2");
+  assert.equal(cleared.lastError, null);
+  assert.equal(cleared.skippedAt, null);
+  assert.equal(cleared.historyCursor, initial.historyCursor);
+  assert.deepEqual(cleared.latestIds, initial.latestIds);
+  assert.equal(cleared.lastIncrementalSuccessAt, initial.lastIncrementalSuccessAt);
+  const paused = recordSourceIssue({ ...first, paused: true }, new Error("Invalid upstream payload"), "retry-2");
+  assert.equal(paused.paused, true);
+  assert.ok(paused.skippedAt);
+});
 
 // Run 39903245375 left a due album isolated behind the normal member queue,
 // spent none of its recovery allowance, and failed on that untouched old state.
@@ -85,11 +102,18 @@ test("transient failures count once per invocation and recover from a persisted 
   assert.equal(reads, before + 1);
   assert.equal(Date.parse(saved.nextRetryAt!) - Date.now(), 6 * 3600_000);
   t.mock.timers.tick(6 * 3600_000);
-  for (const [id, waitHours] of [["probe-2", 12], ["probe-3", 24], ["probe-4", 24]] as const) {
-    assert.equal((await run(id)).errorCount, 1);
-    assert.equal(Date.parse(saved.nextRetryAt!) - Date.now(), waitHours * 3600_000);
-    t.mock.timers.tick(waitHours * 3600_000);
-  }
+  await run("probe-2");
+  assert.equal(saved.failureCount, 0, "Two failed recovery probes clear the saved fault");
+  assert.equal(saved.failureKind, null);
+  assert.equal(saved.skippedAt, null);
+  assert.equal(saved.nextRetryAt, null);
+  assert.equal(saved.recoveryAttempt, 0);
+  assert.equal(saved.lastError, null);
+  assert.equal(saved.lastIncrementalSuccessAt, undefined, "Clearing a fault is not a successful read");
+  assert.equal(saved.historyCursor, "older");
+  const afterClear = reads;
+  await run("probe-2");
+  assert.equal(reads, afterClear, "Do not immediately retry the cleared fault in the same invocation");
   broken = false;
   assert.equal((await run("probe-recovered")).errorCount, 0);
   assert.equal(saved.failureCount, 0);

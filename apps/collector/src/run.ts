@@ -69,6 +69,9 @@ export async function runBatch(source: CollectorSource, store: CollectorStore, o
     const recordIssue = async (sync: SourceSync, error: unknown) => {
       const reason = error instanceof Error ? error.message : "Collection failed.";
       const next = recordSourceIssue(sync, error, invocationId);
+      if (sync.skippedAt && !next.skippedAt && !(error instanceof SourceVerificationPending)) {
+        console.log(JSON.stringify({ event: "source_failure_cleared", memberId: member.id, source: sync.source, recoveryAttempts: (sync.recoveryAttempt ?? 0) + 1 }));
+      }
       // A skipped source remains incomplete. Durable-write/authentication errors
       // never enter this path, even when a source has reached its failure limit.
       await persist([], next);

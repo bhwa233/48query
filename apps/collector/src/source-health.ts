@@ -50,6 +50,11 @@ export function recordSourceIssue<T extends SourceHealth>(sync: T, error: unknow
   const count = Math.min(3, (sync.failureCount ?? 0) + (sync.lastFailureRunId === runId ? 0 : 1));
   const isolate = kind === "protocol" || count >= 3;
   const attempt = isolate ? Math.min(4, (sync.recoveryAttempt ?? 0) + (sync.skippedAt && sync.lastFailureRunId !== runId ? 1 : 0)) : 0;
+  // Two actual recovery failures exhaust this saved fault. Keep all cursors and
+  // success timestamps; clearing a fault must not claim that collection worked.
+  if (sync.skippedAt && !sync.paused && sync.lastFailureRunId !== runId && attempt >= 2) {
+    return { ...sourceRecovered(sync, false, now), status: "pending", lastFailureRunId: runId, lastFailureAt: null };
+  }
   return { ...sync, emptyCheckedAt: null, status: kind === "transient" && count < 3 ? "pending" : "failed", lastError: reason,
     failureKind: kind, failureCount: count, lastFailureRunId: runId, lastFailureAt: at,
     skippedAt: isolate ? sync.skippedAt ?? at : null, recoveryAttempt: attempt,
