@@ -27,12 +27,15 @@ app.use("*", async (c, next) => {
 });
 app.onError((error, c) => {
   let cause: unknown = error;
+  const causes: string[] = [];
   for (let depth = 0; depth < 5 && cause instanceof Error; depth++) {
     if (/no such (?:table|column)/i.test(cause.message)) return c.json({ ok: false, error: { code: "database_not_initialized", message: "Apply D1 migrations before using query data." } }, 503);
+    if (/D1_ERROR|D1 DB|SQLITE_|overload|timeout/i.test(cause.message) && !cause.message.includes("Failed query:"))
+      causes.push(cause.message.slice(0, 300));
     cause = cause.cause;
   }
   if (error instanceof HTTPException) return c.json({ ok: false, error: { code: "http_error", message: error.message } }, error.status);
-  console.error(JSON.stringify({ event: "query_failed", name: error.name }));
+  console.error(JSON.stringify({ event: "query_failed", name: error.name, path: c.req.path, causes }));
   return c.json({ ok: false, error: { code: "internal_error", message: "Unexpected server error." } }, 500);
 });
 app.route("/ingest", ingest);
@@ -63,12 +66,13 @@ async function coverage(db: Database) {
 }
 const memberProjection = (date?: string) => {
   const through = date ? sql`q.occurred_at < strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '+16 hours')` : sql`1 = 1`;
+  const imageThrough = date ? sql`stat_date <= ${date}` : sql`1 = 1`;
   const statsThrough = date ? sql`stat_date <= ${date}` : sql`1 = 1`;
   return sql`m.id, m.name, m.pinyin, m.group_name, m.team,
   (SELECT COALESCE(SUM(messages), 0) FROM query_member_day_counts WHERE member_id = m.id AND ${statsThrough}) AS messages,
   (SELECT COUNT(DISTINCT stat_date) FROM query_member_day_counts WHERE member_id = m.id AND ${statsThrough}) AS active_days,
-  (SELECT COUNT(DISTINCT link.image_id) FROM query_message_images link JOIN query_messages q ON q.id = link.message_id WHERE q.member_id = m.id AND ${publicKinds} AND ${through}) AS images,
-  (SELECT COUNT(*) FROM query_messages q WHERE q.member_id = m.id AND q.kind = 'reply' AND ${through}) AS replies,
+  (SELECT COUNT(DISTINCT image_id) FROM query_public_image_occurrences WHERE member_id = m.id AND ${imageThrough}) AS images,
+  (SELECT COUNT(*) FROM query_messages q INDEXED BY query_messages_member_kind_time WHERE q.member_id = m.id AND q.kind = 'reply' AND ${through}) AS replies,
   (SELECT MAX(q.occurred_at) FROM query_messages q WHERE q.member_id = m.id AND ${publicKinds} AND ${through}) AS latest_message_at`;
 };
 const memberData = (row: Row) => ({ id: String(row.id), name: String(row.name), pinyin: row.pinyin as string | null, groupName: String(row.group_name), team: row.team as string | null, messages: Number(row.messages), activeDays: Number(row.active_days), images: Number(row.images), replies: Number(row.replies), recordings: 0, latestMessageAt: row.latest_message_at as string | null });
@@ -87,7 +91,7 @@ app.openapi(createRoute({ method: "get", path: "/overview", request: { query: Da
     db.all<Row>(sql`SELECT stat_date AS date, SUM(messages) AS count FROM query_member_day_counts WHERE stat_date BETWEEN date(${date}, '-13 day') AND ${date} GROUP BY stat_date ORDER BY date`),
     db.all<Row>(sql`SELECT m.id AS member_id, m.name AS member_name, m.group_name, m.team, SUM(s.messages) AS messages FROM query_members m JOIN query_member_day_counts s ON s.member_id = m.id WHERE s.stat_date = ${date} GROUP BY m.id ORDER BY messages DESC, m.name LIMIT 20`),
     db.all<Row>(sql`SELECT ${projection} FROM ${joins} WHERE ${publicKinds} AND q.occurred_at >= strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '-8 hours') AND q.occurred_at < strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '+16 hours') ORDER BY q.occurred_at DESC, q.id DESC LIMIT 10`),
-    db.all<Row>(sql`SELECT COUNT(DISTINCT link.image_id) AS images FROM query_message_images link JOIN query_messages q ON q.id = link.message_id WHERE ${publicKinds} AND q.occurred_at >= strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '-8 hours') AND q.occurred_at < strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '+16 hours')`),
+    db.all<Row>(sql`SELECT COUNT(DISTINCT image_id) AS images FROM query_public_image_occurrences WHERE stat_date = ${date}`),
     coverage(db),
   ]);
   const totals = totalRows[0];
@@ -117,15 +121,13 @@ app.openapi(createRoute({ method: "get", path: "/rankings", request: { query: Ra
       COUNT(DISTINCT s.stat_date) AS active_days,
       COALESCE(SUM(CASE WHEN s.kind = 'reply' THEN s.messages ELSE 0 END), 0) AS replies,
       (SELECT MAX(q.occurred_at) FROM query_messages q WHERE q.member_id = m.id AND ${inRange}) AS latest_message_at,
-      (SELECT COUNT(DISTINCT link.image_id) FROM query_message_images link JOIN query_messages q ON q.id = link.message_id
-        WHERE q.member_id = m.id AND ${inRange}) AS images
+      (SELECT COUNT(DISTINCT image_id) FROM query_public_image_occurrences WHERE member_id = m.id AND stat_date BETWEEN ${from} AND ${to}) AS images
       FROM query_members m LEFT JOIN query_member_day_counts s ON m.id = s.member_id AND s.stat_date BETWEEN ${from} AND ${to}
       LEFT JOIN query_follower_snapshots f ON f.member_id = m.id AND f.observed_at =
         (SELECT MAX(latest.observed_at) FROM query_follower_snapshots latest WHERE latest.member_id = m.id)
       WHERE ${memberScope} GROUP BY m.id HAVING SUM(s.messages) > 0 OR f.followers IS NOT NULL
       ORDER BY messages DESC, m.name, m.id`),
-    db.all<Row>(sql`SELECT COUNT(DISTINCT link.image_id) AS images FROM query_message_images link
-      JOIN query_messages q ON q.id = link.message_id JOIN query_members m ON m.id = q.member_id WHERE ${scope}`),
+    db.all<Row>(sql`SELECT COUNT(DISTINCT i.image_id) AS images FROM query_public_image_occurrences i JOIN query_members m ON m.id = i.member_id WHERE i.stat_date BETWEEN ${from} AND ${to} AND ${memberScope}`),
     db.all<Row>(sql`SELECT s.stat_date AS date, SUM(s.messages) AS count FROM query_member_day_counts s
       JOIN query_members m ON m.id = s.member_id WHERE ${statsScope} GROUP BY s.stat_date ORDER BY date`),
     db.all<Row>(sql`SELECT s.type, SUM(s.messages) AS count FROM query_member_day_counts s JOIN query_members m ON m.id = s.member_id

@@ -52,6 +52,8 @@ export const queryMessages = sqliteTable("query_messages", {
   sourceFlags: integer("source_flags").notNull().default(1),
   parseStatus: text("parse_status").notNull().default("parsed"),
 }, table => [index("query_messages_author_time").on(table.memberId, table.occurredAt, table.id), index("query_messages_kind_time").on(table.kind, table.occurredAt, table.id),
+  index("query_messages_member_kind_time").on(table.memberId, table.kind, table.occurredAt),
+  index("query_messages_room_time").on(table.roomId, table.occurredAt).where(sql`parse_status = 'parsed' AND sender_id = member_id AND (source_flags & 1) != 0 AND kind IN ('image', 'video')`),
   index("query_messages_public_time").on(table.occurredAt, table.id).where(sql`kind IN ('text', 'image', 'video', 'reply', 'post') AND parse_status = 'parsed'`),
   index("query_messages_public_author_time").on(table.memberId, table.occurredAt, table.id).where(sql`kind IN ('text', 'image', 'video', 'reply', 'post') AND parse_status = 'parsed'`),
 ]);
@@ -63,6 +65,23 @@ export const queryMemberDayCounts = sqliteTable("query_member_day_counts", {
   type: text("type").notNull(),
   messages: integer("messages").notNull(),
 }, table => [primaryKey({ columns: [table.memberId, table.statDate, table.kind, table.type] }), index("query_member_day_counts_date").on(table.statDate, table.memberId)]);
+
+export const queryPublicImageOccurrences = sqliteTable("query_public_image_occurrences", {
+  messageId: text("message_id").notNull(),
+  imageId: text("image_id").notNull(),
+  memberId: text("member_id").notNull(),
+  occurredAt: text("occurred_at").notNull(),
+  statDate: text("stat_date").notNull(),
+  position: integer("position").notNull(),
+  kind: text("kind").notNull(),
+  sourceFlags: integer("source_flags").notNull(),
+}, table => [
+  primaryKey({ columns: [table.messageId, table.imageId] }),
+  index("query_public_images_member_date").on(table.memberId, table.statDate, table.imageId),
+  index("query_public_images_date").on(table.statDate, table.imageId),
+  index("query_public_images_image_time").on(table.imageId, table.occurredAt, table.messageId),
+  index("query_public_images_time").on(table.occurredAt, table.messageId, table.position, table.imageId),
+]);
 
 export const queryImages = sqliteTable("query_images", {
   id: text("id").primaryKey(), sourceUrl: text("source_url").notNull(), galleryUrl: text("gallery_url"), thumbnailUrl: text("thumbnail_url"),

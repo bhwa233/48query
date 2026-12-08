@@ -99,6 +99,13 @@
       "when": 1796693271932,
       "tag": "0014_archive_query_stats",
       "breakpoints": true
+    },
+    {
+      "idx": 15,
+      "version": "6",
+      "when": 1796697850587,
+      "tag": "0015_public_image_index",
+      "breakpoints": true
     }
   ]
 }

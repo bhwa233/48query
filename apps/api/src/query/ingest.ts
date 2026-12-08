@@ -267,7 +267,7 @@ app.openapi(createRoute({ method: "post", path: "/verified-media", request: { bo
       ? `q.room_id = ? AND (q.source_flags & 1) != 0 AND q.kind IN ('image', 'video') AND (${roomAssets.map(() => `(q.occurred_at = ? AND (EXISTS (SELECT 1 FROM query_message_images i WHERE i.message_id = q.id AND i.image_id = ?) OR EXISTS (SELECT 1 FROM query_message_videos v WHERE v.message_id = q.id AND v.video_id = ?)))`).join(" OR ")})`
       : `q.member_id = ? AND (q.source_flags & 104) != 0 AND q.kind = 'post' AND EXISTS (SELECT 1 FROM query_message_images i WHERE i.message_id = q.id AND i.image_id IN (${postIds.map(() => "?").join(", ")}))`;
     const bindings = input.scope === "room" ? [input.roomId, ...roomAssets.flatMap(asset => [asset.occurredAt, asset.id, asset.id])] : [input.memberId, ...postIds];
-    const rows = await db.prepare(`SELECT q.*, m.name AS member_name, owner.name AS room_owner_name FROM query_messages q
+    const rows = await db.prepare(`SELECT q.*, m.name AS member_name, owner.name AS room_owner_name FROM query_messages q INDEXED BY ${input.scope === "room" ? "query_messages_room_time" : "query_messages_member_kind_time"}
       JOIN query_members m ON m.id = q.member_id LEFT JOIN query_members owner ON owner.id = q.room_owner_id
       WHERE q.sender_id = q.member_id AND q.parse_status = 'parsed' AND ${condition}`).bind(...bindings).all();
     for (const row of rows.results) found.set(String(row.id), row);

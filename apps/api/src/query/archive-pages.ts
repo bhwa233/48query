@@ -55,6 +55,24 @@ function summaryScope(input: Filter) {
 }
 const summaryJoin = "query_member_day_counts s JOIN query_members m ON m.id = s.member_id";
 
+function imageScope(input: Filter) {
+  if (input.q) {
+    const filter = scope(input);
+    return { from: `${joins} JOIN query_message_images link ON link.message_id = q.id`, where: filter.where, values: filter.values, date: "date(q.occurred_at, '+8 hours')", time: "q.occurred_at", id: "q.id" };
+  }
+  const clauses = ["1 = 1"];
+  const values: (string | number)[] = [];
+  const add = (condition: string, value: string | number | undefined) => { if (value !== undefined && value !== "") { clauses.push(condition); values.push(value); } };
+  add("link.member_id = ?", input.memberId);
+  if (input.kind && input.kind !== "image") add("link.kind = ?", input.kind);
+  if (input.source) add("(link.source_flags & ?) != 0", contentSourceFlags[input.source]);
+  add("link.stat_date >= ?", input.from);
+  add("link.stat_date <= ?", input.to);
+  add("m.group_name = ?", input.group);
+  add("m.team = ?", input.team);
+  return { from: "query_public_image_occurrences link JOIN query_members m ON m.id = link.member_id", where: clauses.join(" AND "), values, date: "link.stat_date", time: "link.occurred_at", id: "link.message_id" };
+}
+
 function pagination(page: number, pageSize: number, total: number) {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   return { page: Math.min(page, totalPages), pageSize, total, totalPages };
@@ -63,13 +81,14 @@ function pagination(page: number, pageSize: number, total: number) {
 export function registerArchivePages(app: OpenAPIHono<AppEnv>) {
   app.openapi(createRoute({ method: "get", path: "/message-pages", request: { query: pageQuery(100, 20) }, responses: { 200: { description: "Directly addressable message page, newest first with ID tie-breaking.", content: { "application/json": { schema: QueryMessagePageSchema } } }, 400: failure, 503: failure } }), async c => {
     const input = c.req.valid("query"), db = c.env.APP_DB!, filter = scope(input);
-    const base = `FROM ${joins} WHERE ${filter.where}`;
+    const index = input.memberId ? "query_messages_public_author_time" : "query_messages_public_time";
+    const base = `FROM query_messages q INDEXED BY ${index} JOIN query_members m ON m.id = q.member_id WHERE ${filter.where}`;
     const summary = summaryScope(input);
     const count = summary ? `SELECT COALESCE(SUM(s.messages), 0) AS total FROM ${summaryJoin} WHERE ${summary.where}` : `SELECT COUNT(*) AS total FROM query_messages q JOIN query_members m ON m.id = q.member_id WHERE ${filter.where}`;
     const countValues = summary?.values ?? filter.values;
     const result = await db.batch<Row>([
       db.prepare(count).bind(...countValues),
-      db.prepare(`SELECT q.*, m.name AS member_name, owner.name AS room_owner_name ${base} ORDER BY q.occurred_at DESC, q.id DESC LIMIT ? OFFSET (MIN(?, MAX(1, ((${count}) + ? - 1) / ?)) - 1) * ?`).bind(...filter.values, input.pageSize, input.page, ...countValues, input.pageSize, input.pageSize, input.pageSize),
+      db.prepare(`WITH page AS MATERIALIZED (SELECT q.id, q.occurred_at ${base} ORDER BY q.occurred_at DESC, q.id DESC LIMIT ? OFFSET (MIN(?, MAX(1, ((${count}) + ? - 1) / ?)) - 1) * ?) SELECT q.*, m.name AS member_name, owner.name AS room_owner_name FROM page JOIN query_messages q ON q.id = page.id JOIN query_members m ON m.id = q.member_id LEFT JOIN query_members owner ON owner.id = q.room_owner_id ORDER BY page.occurred_at DESC, page.id DESC`).bind(...filter.values, input.pageSize, input.page, ...countValues, input.pageSize, input.pageSize, input.pageSize),
     ]);
     const total = Number(result[0]!.results[0]?.total ?? 0);
     const data = await readMessages(drizzle(db), result[1]!.results);
@@ -77,12 +96,12 @@ export function registerArchivePages(app: OpenAPIHono<AppEnv>) {
   });
 
   app.openapi(createRoute({ method: "get", path: "/image-pages", request: { query: pageQuery(120, 30) }, responses: { 200: { description: "Distinct image page; repeated attachments choose their newest matching message.", content: { "application/json": { schema: QueryImagePageSchema } } }, 400: failure, 503: failure } }), async c => {
-    const input = c.req.valid("query"), db = c.env.APP_DB!, filter = scope(input);
-    const cte = `WITH ranked AS (SELECT link.image_id, link.message_id, link.position, q.occurred_at,
-      ROW_NUMBER() OVER (PARTITION BY link.image_id ORDER BY q.occurred_at DESC, q.id DESC, link.position) AS occurrence
-      FROM ${joins} JOIN query_message_images link ON link.message_id = q.id WHERE ${filter.where}), images AS (SELECT * FROM ranked WHERE occurrence = 1)`;
+    const input = c.req.valid("query"), db = c.env.APP_DB!, filter = imageScope(input);
+    const cte = `WITH ranked AS (SELECT link.image_id, link.message_id, link.position, ${filter.time} AS occurred_at,
+      ROW_NUMBER() OVER (PARTITION BY link.image_id ORDER BY ${filter.time} DESC, ${filter.id} DESC, link.position) AS occurrence
+      FROM ${filter.from} WHERE ${filter.where}), images AS (SELECT * FROM ranked WHERE occurrence = 1)`;
     const result = await db.batch<Row>([
-      db.prepare(`${cte} SELECT COUNT(*) AS total FROM images`).bind(...filter.values),
+      db.prepare(`SELECT COUNT(DISTINCT link.image_id) AS total FROM ${filter.from} WHERE ${filter.where}`).bind(...filter.values),
       db.prepare(`${cte} SELECT * FROM images ORDER BY occurred_at DESC, message_id DESC, position, image_id LIMIT ? OFFSET (MIN(?, MAX(1, ((SELECT COUNT(*) FROM images) + ? - 1) / ?)) - 1) * ?`).bind(...filter.values, input.pageSize, input.page, input.pageSize, input.pageSize, input.pageSize),
     ]);
     const total = Number(result[0]!.results[0]?.total ?? 0);
@@ -108,7 +127,8 @@ export function registerArchivePages(app: OpenAPIHono<AppEnv>) {
     const counts = summary
       ? db.prepare(`SELECT COALESCE(SUM(s.messages), 0) AS messages, COUNT(DISTINCT s.member_id) AS members, COALESCE(SUM(CASE WHEN s.kind = 'reply' THEN s.messages ELSE 0 END), 0) AS replies FROM ${summaryJoin} WHERE ${summary.where}`).bind(...summary.values)
       : db.prepare(`SELECT COUNT(*) AS messages, COUNT(DISTINCT q.member_id) AS members, COALESCE(SUM(q.kind = 'reply'), 0) AS replies FROM ${joins} WHERE ${filter.where}`).bind(...filter.values);
-    const [result, images] = await db.batch<Row>([counts, db.prepare(`SELECT COUNT(DISTINCT link.image_id) AS images FROM ${joins} JOIN query_message_images link ON link.message_id = q.id WHERE ${filter.where}`).bind(...filter.values)]);
+    const pictures = imageScope(input);
+    const [result, images] = await db.batch<Row>([counts, db.prepare(`SELECT COUNT(DISTINCT link.image_id) AS images FROM ${pictures.from} WHERE ${pictures.where}`).bind(...pictures.values)]);
     const row = result!.results[0];
     return c.json({ ok: true as const, data: { messages: Number(row?.messages ?? 0), members: Number(row?.members ?? 0), replies: Number(row?.replies ?? 0), images: Number(images!.results[0]?.images ?? 0) } }, 200);
   });
@@ -128,11 +148,12 @@ export function registerArchivePages(app: OpenAPIHono<AppEnv>) {
     const daily = summary
       ? db.prepare(`SELECT s.stat_date AS date, SUM(s.messages) AS messages, SUM(CASE WHEN s.kind = 'reply' THEN s.messages ELSE 0 END) AS replies FROM ${summaryJoin} WHERE ${summary.where} GROUP BY s.stat_date ORDER BY s.stat_date`).bind(...summary.values)
       : db.prepare(`SELECT date(q.occurred_at, '+8 hours') AS date, COUNT(*) AS messages, SUM(q.kind = 'reply') AS replies FROM ${joins} WHERE ${filter.where} GROUP BY date ORDER BY date`).bind(...filter.values);
-    const pictures = `FROM ${joins} JOIN query_message_images link ON link.message_id = q.id WHERE ${filter.where}`;
+    const imageFilter = imageScope(range);
+    const pictures = `FROM ${imageFilter.from} WHERE ${imageFilter.where}`;
     const result = await db.batch<Row>([
       daily,
-      db.prepare(`SELECT date(q.occurred_at, '+8 hours') AS date, COUNT(DISTINCT link.image_id) AS images ${pictures} GROUP BY date`).bind(...filter.values),
-      db.prepare(`SELECT COUNT(DISTINCT link.image_id) AS images ${pictures}`).bind(...filter.values),
+      db.prepare(`SELECT ${imageFilter.date} AS date, COUNT(DISTINCT link.image_id) AS images ${pictures} GROUP BY date`).bind(...imageFilter.values),
+      db.prepare(`SELECT COUNT(DISTINCT link.image_id) AS images ${pictures}`).bind(...imageFilter.values),
     ]);
     const imagesByDate = new Map(result[1]!.results.map(row => [String(row.date), Number(row.images)]));
     const days = result[0]!.results.map(row => ({ date: String(row.date), messages: Number(row.messages), images: imagesByDate.get(String(row.date)) ?? 0, replies: Number(row.replies) }));
