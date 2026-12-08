@@ -36,6 +36,25 @@ function scope(input: Filter) {
   return { where: clauses.join(" AND "), values };
 }
 
+// The summary table is exact for date, member, kind and directory filters.
+// Text, source flags and attachment-existence filters require original rows.
+function summaryScope(input: Filter) {
+  if (input.q || input.source || input.kind === "image") return null;
+  const clauses = ["1 = 1"];
+  const values: string[] = [];
+  const add = (condition: string, value?: string) => {
+    if (value) { clauses.push(condition); values.push(value); }
+  };
+  add("s.member_id = ?", input.memberId);
+  add("s.kind = ?", input.kind);
+  add("s.stat_date >= ?", input.from);
+  add("s.stat_date <= ?", input.to);
+  add("m.group_name = ?", input.group);
+  add("m.team = ?", input.team);
+  return { where: clauses.join(" AND "), values };
+}
+const summaryJoin = "query_member_day_counts s JOIN query_members m ON m.id = s.member_id";
+
 function pagination(page: number, pageSize: number, total: number) {
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   return { page: Math.min(page, totalPages), pageSize, total, totalPages };
@@ -45,10 +64,12 @@ export function registerArchivePages(app: OpenAPIHono<AppEnv>) {
   app.openapi(createRoute({ method: "get", path: "/message-pages", request: { query: pageQuery(100, 20) }, responses: { 200: { description: "Directly addressable message page, newest first with ID tie-breaking.", content: { "application/json": { schema: QueryMessagePageSchema } } }, 400: failure, 503: failure } }), async c => {
     const input = c.req.valid("query"), db = c.env.APP_DB!, filter = scope(input);
     const base = `FROM ${joins} WHERE ${filter.where}`;
-    const count = `SELECT COUNT(*) AS total ${base}`;
+    const summary = summaryScope(input);
+    const count = summary ? `SELECT COALESCE(SUM(s.messages), 0) AS total FROM ${summaryJoin} WHERE ${summary.where}` : `SELECT COUNT(*) AS total FROM query_messages q JOIN query_members m ON m.id = q.member_id WHERE ${filter.where}`;
+    const countValues = summary?.values ?? filter.values;
     const result = await db.batch<Row>([
-      db.prepare(count).bind(...filter.values),
-      db.prepare(`SELECT q.*, m.name AS member_name, owner.name AS room_owner_name ${base} ORDER BY q.occurred_at DESC, q.id DESC LIMIT ? OFFSET (MIN(?, MAX(1, ((${count}) + ? - 1) / ?)) - 1) * ?`).bind(...filter.values, input.pageSize, input.page, ...filter.values, input.pageSize, input.pageSize, input.pageSize),
+      db.prepare(count).bind(...countValues),
+      db.prepare(`SELECT q.*, m.name AS member_name, owner.name AS room_owner_name ${base} ORDER BY q.occurred_at DESC, q.id DESC LIMIT ? OFFSET (MIN(?, MAX(1, ((${count}) + ? - 1) / ?)) - 1) * ?`).bind(...filter.values, input.pageSize, input.page, ...countValues, input.pageSize, input.pageSize, input.pageSize),
     ]);
     const total = Number(result[0]!.results[0]?.total ?? 0);
     const data = await readMessages(drizzle(db), result[1]!.results);
@@ -83,25 +104,38 @@ export function registerArchivePages(app: OpenAPIHono<AppEnv>) {
   });
 
   app.openapi(createRoute({ method: "get", path: "/content-summary", request: { query: totalsQuery }, responses: { 200: { description: "Message and distinct-image totals for the selected content filters.", content: { "application/json": { schema: QueryContentTotalsSchema } } }, 400: failure, 503: failure } }), async c => {
-    const filter = scope(c.req.valid("query"));
-    const row = await c.env.APP_DB!.prepare(`SELECT COUNT(DISTINCT q.id) AS messages, COUNT(DISTINCT q.member_id) AS members, COUNT(DISTINCT link.image_id) AS images, COUNT(DISTINCT CASE WHEN q.kind = 'reply' THEN q.id END) AS replies FROM ${joins} LEFT JOIN query_message_images link ON link.message_id = q.id WHERE ${filter.where}`).bind(...filter.values).first<{ messages: number; members: number; images: number; replies: number }>();
-    return c.json({ ok: true as const, data: row ?? { messages: 0, members: 0, images: 0, replies: 0 } }, 200);
+    const input = c.req.valid("query"), db = c.env.APP_DB!, filter = scope(input), summary = summaryScope(input);
+    const counts = summary
+      ? db.prepare(`SELECT COALESCE(SUM(s.messages), 0) AS messages, COUNT(DISTINCT s.member_id) AS members, COALESCE(SUM(CASE WHEN s.kind = 'reply' THEN s.messages ELSE 0 END), 0) AS replies FROM ${summaryJoin} WHERE ${summary.where}`).bind(...summary.values)
+      : db.prepare(`SELECT COUNT(*) AS messages, COUNT(DISTINCT q.member_id) AS members, COALESCE(SUM(q.kind = 'reply'), 0) AS replies FROM ${joins} WHERE ${filter.where}`).bind(...filter.values);
+    const [result, images] = await db.batch<Row>([counts, db.prepare(`SELECT COUNT(DISTINCT link.image_id) AS images FROM ${joins} JOIN query_message_images link ON link.message_id = q.id WHERE ${filter.where}`).bind(...filter.values)]);
+    const row = result!.results[0];
+    return c.json({ ok: true as const, data: { messages: Number(row?.messages ?? 0), members: Number(row?.members ?? 0), replies: Number(row?.replies ?? 0), images: Number(images!.results[0]?.images ?? 0) } }, 200);
   });
 
   app.openapi(createRoute({ method: "get", path: "/activity", request: { query: activityQuery }, responses: { 200: { description: "Full calendar-year archived activity, independent of list pagination.", content: { "application/json": { schema: QueryActivitySchema } } }, 400: failure, 503: failure } }), async c => {
     const input = c.req.valid("query"), db = c.env.APP_DB!;
     const asOf = input.to ?? new Date(Date.now() + 8 * 3600_000 - 86400_000).toISOString().slice(0, 10);
     const all = scope({ ...input, to: asOf });
-    const years = (await db.prepare(`SELECT DISTINCT CAST(strftime('%Y', q.occurred_at, '+8 hours') AS INTEGER) AS year FROM ${joins} WHERE ${all.where} ORDER BY year DESC`).bind(...all.values).all<{ year: number }>()).results.map(row => row.year);
+    const summaryAll = summaryScope({ ...input, to: asOf });
+    const yearsQuery = summaryAll
+      ? db.prepare(`SELECT DISTINCT CAST(substr(s.stat_date, 1, 4) AS INTEGER) AS year FROM ${summaryJoin} WHERE ${summaryAll.where} ORDER BY year DESC`).bind(...summaryAll.values)
+      : db.prepare(`SELECT DISTINCT CAST(strftime('%Y', q.occurred_at, '+8 hours') AS INTEGER) AS year FROM ${joins} WHERE ${all.where} ORDER BY year DESC`).bind(...all.values);
+    const years = (await yearsQuery.all<{ year: number }>()).results.map(row => row.year);
     const year = input.year ?? years[0] ?? Number(asOf.slice(0, 4));
-    const filter = scope({ ...input, from: `${year}-01-01`, to: asOf < `${year}-12-31` ? asOf : `${year}-12-31` });
-    const cte = `WITH selected AS (SELECT q.* FROM ${joins} WHERE ${filter.where})`;
+    const range = { ...input, from: `${year}-01-01`, to: asOf < `${year}-12-31` ? asOf : `${year}-12-31` };
+    const filter = scope(range), summary = summaryScope(range);
+    const daily = summary
+      ? db.prepare(`SELECT s.stat_date AS date, SUM(s.messages) AS messages, SUM(CASE WHEN s.kind = 'reply' THEN s.messages ELSE 0 END) AS replies FROM ${summaryJoin} WHERE ${summary.where} GROUP BY s.stat_date ORDER BY s.stat_date`).bind(...summary.values)
+      : db.prepare(`SELECT date(q.occurred_at, '+8 hours') AS date, COUNT(*) AS messages, SUM(q.kind = 'reply') AS replies FROM ${joins} WHERE ${filter.where} GROUP BY date ORDER BY date`).bind(...filter.values);
+    const pictures = `FROM ${joins} JOIN query_message_images link ON link.message_id = q.id WHERE ${filter.where}`;
     const result = await db.batch<Row>([
-      db.prepare(`${cte}, daily AS (SELECT date(occurred_at, '+8 hours') AS date, COUNT(*) AS messages, SUM(kind = 'reply') AS replies FROM selected GROUP BY date), pictures AS (SELECT date(q.occurred_at, '+8 hours') AS date, COUNT(DISTINCT link.image_id) AS images FROM selected q JOIN query_message_images link ON link.message_id = q.id GROUP BY date) SELECT daily.*, COALESCE(pictures.images, 0) AS images FROM daily LEFT JOIN pictures ON pictures.date = daily.date ORDER BY daily.date`).bind(...filter.values),
-      db.prepare(`${cte} SELECT COUNT(DISTINCT q.id) AS messages, COUNT(DISTINCT link.image_id) AS images, COUNT(DISTINCT CASE WHEN q.kind = 'reply' THEN q.id END) AS replies FROM selected q LEFT JOIN query_message_images link ON link.message_id = q.id`).bind(...filter.values),
+      daily,
+      db.prepare(`SELECT date(q.occurred_at, '+8 hours') AS date, COUNT(DISTINCT link.image_id) AS images ${pictures} GROUP BY date`).bind(...filter.values),
+      db.prepare(`SELECT COUNT(DISTINCT link.image_id) AS images ${pictures}`).bind(...filter.values),
     ]);
-    const days = result[0]!.results.map(row => ({ date: String(row.date), messages: Number(row.messages), images: Number(row.images), replies: Number(row.replies) }));
-    const row = result[1]!.results[0];
-    return c.json({ ok: true as const, data: { year, years: [...new Set([year, ...years])].toSorted((a, b) => b - a), asOf, days, totals: { messages: Number(row?.messages ?? 0), images: Number(row?.images ?? 0), replies: Number(row?.replies ?? 0), activeDays: days.length } } }, 200);
+    const imagesByDate = new Map(result[1]!.results.map(row => [String(row.date), Number(row.images)]));
+    const days = result[0]!.results.map(row => ({ date: String(row.date), messages: Number(row.messages), images: imagesByDate.get(String(row.date)) ?? 0, replies: Number(row.replies) }));
+    return c.json({ ok: true as const, data: { year, years: [...new Set([year, ...years])].toSorted((a, b) => b - a), asOf, days, totals: { messages: days.reduce((sum, day) => sum + day.messages, 0), images: Number(result[2]!.results[0]?.images ?? 0), replies: days.reduce((sum, day) => sum + day.replies, 0), activeDays: days.length } } }, 200);
   });
 }

@@ -49,8 +49,8 @@ const post = (data, origin) => ({
 
 try {
   const webPort = await freePort();
-  const webOrigin = `http://localhost:${webPort}`;
-  const web = launch(["exec", "vinext", "dev", "--port", String(webPort)], {
+  const webOrigin = `http://127.0.0.1:${webPort}`;
+  const web = launch(["exec", "vinext", "dev", "--host", "127.0.0.1", "--port", String(webPort)], {
     cwd: webDirectory,
     env: { NEXT_PUBLIC_API_BASE_URL: "", NEXT_PUBLIC_SITE_URL: webOrigin },
   });
@@ -96,13 +96,15 @@ try {
   await close(web);
 
   const port = await freePort();
-  const origin = `http://localhost:${port}`;
+  const origin = `http://127.0.0.1:${port}`;
   const baseArgs = [
     "exec",
     "wrangler",
     "dev",
     "--port",
     String(port),
+    "--ip",
+    "127.0.0.1",
     "--inspector-port",
     "0",
     "--persist-to",
@@ -545,7 +547,7 @@ try {
     "PASS D1 API: uninitialized database, local migration, creation/readback, validation, no-store",
   );
   const previewPort = await freePort();
-  const previewOrigin = `http://localhost:${previewPort}`;
+  const previewOrigin = `http://127.0.0.1:${previewPort}`;
   const preview = launch(
     [
       "exec",
@@ -555,6 +557,8 @@ try {
       "dist/server/wrangler.json",
       "--port",
       String(previewPort),
+      "--ip",
+      "127.0.0.1",
       "--inspector-port",
       "0",
       "--persist-to",
@@ -590,6 +594,9 @@ try {
   const next = await request(previewOrigin, `/api/query/messages?memberId=smoke-member&limit=1&before=${encodeURIComponent(page.nextCursor)}`);
   assert.notEqual(next.json().data[0].id, page.data[0].id);
   assert.equal(proxied.response.headers.get("cache-control"), "public, max-age=60, stale-while-revalidate=300");
+  const cached = await request(previewOrigin, "/api/query/messages?limit=1&memberId=smoke-member");
+  assert.equal(cached.response.headers.get("x-query-cache"), "HIT", "Equivalent public queries must use the Worker cache");
+  assert.deepEqual(cached.json(), page);
   assert.equal((await request(previewOrigin, "/api/query/members/smoke-member")).json().data.id, "smoke-member");
   await request(previewOrigin, "/api/query/rankings?from=invalid", 400);
   assert.equal((await request(previewOrigin, "/api/query/melee")).json().ok, true);

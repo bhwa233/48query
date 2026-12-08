@@ -92,6 +92,13 @@
       "when": 1793944894569,
       "tag": "0013_ingest_idempotency",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1796693271932,
+      "tag": "0014_archive_query_stats",
+      "breakpoints": true
     }
   ]
 }

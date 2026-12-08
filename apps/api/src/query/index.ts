@@ -54,18 +54,19 @@ async function sourceStates(db: Database, memberId: string): Promise<SourceSync[
 async function coverage(db: Database) {
   const [row] = await db.all<Row>(sql`SELECT
     (SELECT COUNT(*) FROM query_members WHERE status = 'active') AS total_members,
-    COUNT(DISTINCT q.member_id) AS members_covered, MIN(date(q.occurred_at, '+8 hours')) AS earliest_date, MAX(date(q.occurred_at, '+8 hours')) AS latest_date,
+    COUNT(DISTINCT member_id) AS members_covered, MIN(stat_date) AS earliest_date, MAX(stat_date) AS latest_date,
     (SELECT completed_at FROM query_batches WHERE completed_at IS NOT NULL ORDER BY completed_at DESC LIMIT 1) AS last_batch_completed_at
-    FROM query_messages q WHERE ${publicKinds}`);
+    FROM query_member_day_counts`);
   const covered = Number(row?.members_covered ?? 0);
   // Non-empty samples prove coverage, not complete history or account access.
   return { status: covered > 0 ? "partial" as const : "unavailable" as const, earliestDate: typeof row?.earliest_date === "string" ? row.earliest_date : null, latestDate: typeof row?.latest_date === "string" ? row.latest_date : null, membersCovered: covered, totalMembers: Number(row?.total_members ?? 0), lastBatchCompletedAt: typeof row?.last_batch_completed_at === "string" ? row.last_batch_completed_at : null };
 }
 const memberProjection = (date?: string) => {
-  const through = date ? sql`date(q.occurred_at, '+8 hours') <= ${date}` : sql`1 = 1`;
+  const through = date ? sql`q.occurred_at < strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '+16 hours')` : sql`1 = 1`;
+  const statsThrough = date ? sql`stat_date <= ${date}` : sql`1 = 1`;
   return sql`m.id, m.name, m.pinyin, m.group_name, m.team,
-  (SELECT COUNT(*) FROM query_messages q WHERE q.member_id = m.id AND ${publicKinds} AND ${through}) AS messages,
-  (SELECT COUNT(DISTINCT date(q.occurred_at, '+8 hours')) FROM query_messages q WHERE q.member_id = m.id AND ${publicKinds} AND ${through}) AS active_days,
+  (SELECT COALESCE(SUM(messages), 0) FROM query_member_day_counts WHERE member_id = m.id AND ${statsThrough}) AS messages,
+  (SELECT COUNT(DISTINCT stat_date) FROM query_member_day_counts WHERE member_id = m.id AND ${statsThrough}) AS active_days,
   (SELECT COUNT(DISTINCT link.image_id) FROM query_message_images link JOIN query_messages q ON q.id = link.message_id WHERE q.member_id = m.id AND ${publicKinds} AND ${through}) AS images,
   (SELECT COUNT(*) FROM query_messages q WHERE q.member_id = m.id AND q.kind = 'reply' AND ${through}) AS replies,
   (SELECT MAX(q.occurred_at) FROM query_messages q WHERE q.member_id = m.id AND ${publicKinds} AND ${through}) AS latest_message_at`;
@@ -73,7 +74,7 @@ const memberProjection = (date?: string) => {
 const memberData = (row: Row) => ({ id: String(row.id), name: String(row.name), pinyin: row.pinyin as string | null, groupName: String(row.group_name), team: row.team as string | null, messages: Number(row.messages), activeDays: Number(row.active_days), images: Number(row.images), replies: Number(row.replies), recordings: 0, latestMessageAt: row.latest_message_at as string | null });
 // Every public attachment belongs to a public message. Existence keeps text-only
 // members and uses cumulative archives, independent of the ranking date range.
-const memberHasContent = sql`EXISTS (SELECT 1 FROM query_messages q WHERE q.member_id = m.id AND ${publicKinds})`;
+const memberHasContent = sql`EXISTS (SELECT 1 FROM query_member_day_counts WHERE member_id = m.id)`;
 
 app.openapi(createRoute({ method: "get", path: "/overview", request: { query: DateQuery }, responses: { 200: { description: "Daily text/image statistics (Asia/Shanghai).", content: { "application/json": { schema: QueryOverviewSchema } } }, 503: unavailable } }), async c => {
   const db = database(c.env);
@@ -81,12 +82,12 @@ app.openapi(createRoute({ method: "get", path: "/overview", request: { query: Da
   const [totalRows, breakdown, activity, ranking, recent, imageRows, cover] = await Promise.all([
     db.all<Row>(sql`SELECT COUNT(*) AS messages, COUNT(DISTINCT q.member_id) AS active_members, COUNT(CASE WHEN q.kind = 'reply' THEN 1 END) AS replies,
       COUNT(CASE WHEN EXISTS (SELECT 1 FROM query_message_images link WHERE link.message_id = q.id) THEN 1 END) AS image_messages
-      FROM query_messages q WHERE ${publicKinds} AND date(q.occurred_at, '+8 hours') = ${date}`),
-    db.all<Row>(sql`SELECT type, COUNT(*) AS count FROM query_messages q WHERE ${publicKinds} AND date(q.occurred_at, '+8 hours') = ${date} GROUP BY type ORDER BY count DESC`),
-    db.all<Row>(sql`SELECT date(q.occurred_at, '+8 hours') AS date, COUNT(*) AS count FROM query_messages q WHERE ${publicKinds} AND date(q.occurred_at, '+8 hours') BETWEEN date(${date}, '-13 day') AND ${date} GROUP BY date ORDER BY date`),
-    db.all<Row>(sql`SELECT m.id AS member_id, m.name AS member_name, m.group_name, m.team, COUNT(q.id) AS messages FROM query_members m JOIN query_messages q ON q.member_id = m.id WHERE ${publicKinds} AND date(q.occurred_at, '+8 hours') = ${date} GROUP BY m.id ORDER BY messages DESC, m.name LIMIT 20`),
-    db.all<Row>(sql`SELECT ${projection} FROM ${joins} WHERE ${publicKinds} AND date(q.occurred_at, '+8 hours') = ${date} ORDER BY q.occurred_at DESC, q.id DESC LIMIT 10`),
-    db.all<Row>(sql`SELECT COUNT(DISTINCT link.image_id) AS images FROM query_message_images link JOIN query_messages q ON q.id = link.message_id WHERE ${publicKinds} AND date(q.occurred_at, '+8 hours') = ${date}`),
+      FROM query_messages q WHERE ${publicKinds} AND q.occurred_at >= strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '-8 hours') AND q.occurred_at < strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '+16 hours')`),
+    db.all<Row>(sql`SELECT type, SUM(messages) AS count FROM query_member_day_counts WHERE stat_date = ${date} GROUP BY type ORDER BY count DESC`),
+    db.all<Row>(sql`SELECT stat_date AS date, SUM(messages) AS count FROM query_member_day_counts WHERE stat_date BETWEEN date(${date}, '-13 day') AND ${date} GROUP BY stat_date ORDER BY date`),
+    db.all<Row>(sql`SELECT m.id AS member_id, m.name AS member_name, m.group_name, m.team, SUM(s.messages) AS messages FROM query_members m JOIN query_member_day_counts s ON s.member_id = m.id WHERE s.stat_date = ${date} GROUP BY m.id ORDER BY messages DESC, m.name LIMIT 20`),
+    db.all<Row>(sql`SELECT ${projection} FROM ${joins} WHERE ${publicKinds} AND q.occurred_at >= strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '-8 hours') AND q.occurred_at < strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '+16 hours') ORDER BY q.occurred_at DESC, q.id DESC LIMIT 10`),
+    db.all<Row>(sql`SELECT COUNT(DISTINCT link.image_id) AS images FROM query_message_images link JOIN query_messages q ON q.id = link.message_id WHERE ${publicKinds} AND q.occurred_at >= strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '-8 hours') AND q.occurred_at < strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '+16 hours')`),
     coverage(db),
   ]);
   const totals = totalRows[0];
@@ -109,24 +110,26 @@ app.openapi(createRoute({ method: "get", path: "/rankings", request: { query: Ra
   if (team) conditions.push(sql`m.team = ${team}`);
   const memberScope = sql.join(conditions, sql` AND `);
   const scope = sql`${inRange} AND ${memberScope}`;
+  const statsScope = sql`s.stat_date BETWEEN ${from} AND ${to} AND ${memberScope}`;
   const [rows, imageRows, activity, breakdown, recent, directory, cover] = await Promise.all([
-    db.all<Row>(sql`SELECT m.id, m.name, m.pinyin, m.group_name, m.team, COUNT(q.id) AS messages,
+    db.all<Row>(sql`SELECT m.id, m.name, m.pinyin, m.group_name, m.team, COALESCE(SUM(s.messages), 0) AS messages,
       f.followers, f.observed_at AS followers_observed_at,
-      COUNT(DISTINCT date(q.occurred_at, '+8 hours')) AS active_days,
-      SUM(CASE WHEN q.kind = 'reply' THEN 1 ELSE 0 END) AS replies, MAX(q.occurred_at) AS latest_message_at,
+      COUNT(DISTINCT s.stat_date) AS active_days,
+      COALESCE(SUM(CASE WHEN s.kind = 'reply' THEN s.messages ELSE 0 END), 0) AS replies,
+      (SELECT MAX(q.occurred_at) FROM query_messages q WHERE q.member_id = m.id AND ${inRange}) AS latest_message_at,
       (SELECT COUNT(DISTINCT link.image_id) FROM query_message_images link JOIN query_messages q ON q.id = link.message_id
         WHERE q.member_id = m.id AND ${inRange}) AS images
-      FROM query_members m LEFT JOIN query_messages q ON m.id = q.member_id AND ${inRange}
+      FROM query_members m LEFT JOIN query_member_day_counts s ON m.id = s.member_id AND s.stat_date BETWEEN ${from} AND ${to}
       LEFT JOIN query_follower_snapshots f ON f.member_id = m.id AND f.observed_at =
         (SELECT MAX(latest.observed_at) FROM query_follower_snapshots latest WHERE latest.member_id = m.id)
-      WHERE ${memberScope} GROUP BY m.id HAVING COUNT(q.id) > 0 OR f.followers IS NOT NULL
+      WHERE ${memberScope} GROUP BY m.id HAVING SUM(s.messages) > 0 OR f.followers IS NOT NULL
       ORDER BY messages DESC, m.name, m.id`),
     db.all<Row>(sql`SELECT COUNT(DISTINCT link.image_id) AS images FROM query_message_images link
       JOIN query_messages q ON q.id = link.message_id JOIN query_members m ON m.id = q.member_id WHERE ${scope}`),
-    db.all<Row>(sql`SELECT date(q.occurred_at, '+8 hours') AS date, COUNT(*) AS count FROM query_messages q
-      JOIN query_members m ON m.id = q.member_id WHERE ${scope} GROUP BY date ORDER BY date`),
-    db.all<Row>(sql`SELECT q.type, COUNT(*) AS count FROM query_messages q JOIN query_members m ON m.id = q.member_id
-      WHERE ${scope} GROUP BY q.type ORDER BY count DESC, q.type`),
+    db.all<Row>(sql`SELECT s.stat_date AS date, SUM(s.messages) AS count FROM query_member_day_counts s
+      JOIN query_members m ON m.id = s.member_id WHERE ${statsScope} GROUP BY s.stat_date ORDER BY date`),
+    db.all<Row>(sql`SELECT s.type, SUM(s.messages) AS count FROM query_member_day_counts s JOIN query_members m ON m.id = s.member_id
+      WHERE ${statsScope} GROUP BY s.type ORDER BY count DESC, s.type`),
     db.all<Row>(sql`SELECT ${projection} FROM ${joins} WHERE ${scope} ORDER BY q.occurred_at DESC, q.id DESC LIMIT 4`),
     db.all<Row>(sql`SELECT DISTINCT group_name, team FROM query_members m WHERE m.status = 'active' AND ${memberHasContent} ORDER BY group_name, team`),
     coverage(db),
@@ -157,8 +160,8 @@ app.openapi(createRoute({ method: "get", path: "/members/{id}", request: { param
   const rows = await db.all<Row>(sql`SELECT ${memberProjection(date)} FROM query_members m WHERE m.id = ${id}`);
   if (!rows[0]) return c.json({ ok: false as const, error: { code: "not_found", message: "Member not found." } }, 404);
   const [activity, recent, sync, cover] = await Promise.all([
-    db.all<Row>(sql`SELECT date(q.occurred_at, '+8 hours') AS date, COUNT(*) AS count FROM query_messages q WHERE q.member_id = ${id} AND ${publicKinds} AND date(q.occurred_at, '+8 hours') BETWEEN date(${date}, '-13 day') AND ${date} GROUP BY date ORDER BY date`),
-    db.all<Row>(sql`SELECT ${projection} FROM ${joins} WHERE q.member_id = ${id} AND ${publicKinds} AND date(q.occurred_at, '+8 hours') <= ${date} ORDER BY q.occurred_at DESC, q.id DESC LIMIT 20`), sourceStates(db, id), coverage(db),
+    db.all<Row>(sql`SELECT stat_date AS date, SUM(messages) AS count FROM query_member_day_counts WHERE member_id = ${id} AND stat_date BETWEEN date(${date}, '-13 day') AND ${date} GROUP BY stat_date ORDER BY date`),
+    db.all<Row>(sql`SELECT ${projection} FROM ${joins} WHERE q.member_id = ${id} AND ${publicKinds} AND q.occurred_at < strftime('%Y-%m-%dT%H:%M:%fZ', ${date}, '+16 hours') ORDER BY q.occurred_at DESC, q.id DESC LIMIT 20`), sourceStates(db, id), coverage(db),
   ]);
   return c.json({ ok: true as const, data: { ...memberData(rows[0]), dailyActivity: activity.map(row => ({ date: String(row.date), count: Number(row.count) })), recentMessages: await messages(db, recent), sync }, coverage: cover }, 200);
 });
@@ -176,8 +179,8 @@ app.openapi(createRoute({ method: "get", path: "/messages", request: { query: Me
   if (kind === "image") conditions.push(sql`EXISTS (SELECT 1 FROM query_message_images link WHERE link.message_id = q.id)`);
   else if (kind && !["excluded", "unknown"].includes(kind)) conditions.push(sql`q.kind = ${kind}`);
   if (source) conditions.push(sql`(q.source_flags & ${sourceBits[source]}) != 0`);
-  if (from) conditions.push(sql`date(q.occurred_at, '+8 hours') >= ${from}`);
-  if (to) conditions.push(sql`date(q.occurred_at, '+8 hours') <= ${to}`);
+  if (from) conditions.push(sql`q.occurred_at >= strftime('%Y-%m-%dT%H:%M:%fZ', ${from}, '-8 hours')`);
+  if (to) conditions.push(sql`q.occurred_at < strftime('%Y-%m-%dT%H:%M:%fZ', ${to}, '+16 hours')`);
   if (boundary) conditions.push(sql`(q.occurred_at < ${boundary.at} OR (q.occurred_at = ${boundary.at} AND q.id < ${boundary.id}))`);
   const rows = await db.all<Row>(sql`SELECT ${projection} FROM ${joins} WHERE ${sql.join(conditions, sql` AND `)} ORDER BY q.occurred_at DESC, q.id DESC LIMIT ${limit + 1}`);
   const hasMore = rows.length > limit;

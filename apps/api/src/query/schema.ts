@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const queryMembers = sqliteTable("query_members", {
@@ -50,7 +51,18 @@ export const queryMessages = sqliteTable("query_messages", {
   source: text("source").notNull().default("room"),
   sourceFlags: integer("source_flags").notNull().default(1),
   parseStatus: text("parse_status").notNull().default("parsed"),
-}, table => [index("query_messages_author_time").on(table.memberId, table.occurredAt, table.id), index("query_messages_kind_time").on(table.kind, table.occurredAt, table.id)]);
+}, table => [index("query_messages_author_time").on(table.memberId, table.occurredAt, table.id), index("query_messages_kind_time").on(table.kind, table.occurredAt, table.id),
+  index("query_messages_public_time").on(table.occurredAt, table.id).where(sql`kind IN ('text', 'image', 'video', 'reply', 'post') AND parse_status = 'parsed'`),
+  index("query_messages_public_author_time").on(table.memberId, table.occurredAt, table.id).where(sql`kind IN ('text', 'image', 'video', 'reply', 'post') AND parse_status = 'parsed'`),
+]);
+
+export const queryMemberDayCounts = sqliteTable("query_member_day_counts", {
+  memberId: text("member_id").notNull(),
+  statDate: text("stat_date").notNull(),
+  kind: text("kind").notNull(),
+  type: text("type").notNull(),
+  messages: integer("messages").notNull(),
+}, table => [primaryKey({ columns: [table.memberId, table.statDate, table.kind, table.type] }), index("query_member_day_counts_date").on(table.statDate, table.memberId)]);
 
 export const queryImages = sqliteTable("query_images", {
   id: text("id").primaryKey(), sourceUrl: text("source_url").notNull(), galleryUrl: text("gallery_url"), thumbnailUrl: text("thumbnail_url"),
@@ -58,7 +70,7 @@ export const queryImages = sqliteTable("query_images", {
 });
 export const queryMessageImages = sqliteTable("query_message_images", {
   messageId: text("message_id").notNull().references(() => queryMessages.id), imageId: text("image_id").notNull().references(() => queryImages.id), position: integer("position").notNull(),
-}, table => [primaryKey({ columns: [table.messageId, table.imageId] })]);
+}, table => [primaryKey({ columns: [table.messageId, table.imageId] }), index("query_message_images_image").on(table.imageId, table.messageId)]);
 export const queryVideos = sqliteTable("query_videos", {
   id: text("id").primaryKey(), sourceUrl: text("source_url").notNull(), galleryUrl: text("gallery_url"), thumbnailUrl: text("thumbnail_url"),
   bytes: integer("bytes"), status: text("status").notNull().default("pending"), skipReason: text("skip_reason"), updatedAt: text("updated_at").notNull(),
@@ -114,7 +126,7 @@ export const queryBatches = sqliteTable("query_batches", {
   errorMessage: text("error_message"),
   countsTracked: integer("counts_tracked", { mode: "boolean" }).notNull().default(false),
   runId: text("run_id").references(() => queryCollectorRuns.id), memberId: text("member_id"), phase: text("phase"),
-}, table => [index("query_batches_run").on(table.runId, table.id)]);
+}, table => [index("query_batches_run").on(table.runId, table.id), index("query_batches_completed").on(table.completedAt).where(sql`completed_at IS NOT NULL`)]);
 
 export const queryBatchItems = sqliteTable("query_batch_items", {
   batchId: text("batch_id").notNull().references(() => queryBatches.id),
