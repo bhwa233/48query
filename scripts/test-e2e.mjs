@@ -26,8 +26,8 @@ for (const signal of ["SIGTERM", "SIGINT"])
 try {
   const apiPort = await freePort();
   const webPort = await freePort();
-  const webOrigin = `http://localhost:${webPort}`;
-  const apiOrigin = `http://localhost:${apiPort}`;
+  const webOrigin = `http://127.0.0.1:${webPort}`;
+  const apiOrigin = `http://127.0.0.1:${apiPort}`;
   await launch(
     [
       "exec",
@@ -53,6 +53,8 @@ try {
       "wrangler.d1.jsonc",
       "--port",
       String(apiPort),
+      "--ip",
+      "127.0.0.1",
       "--inspector-port",
       "0",
       "--persist-to",
@@ -116,7 +118,7 @@ try {
     });
     if (!melee.ok) throw new Error(`E2E weekly ranking seed failed: ${melee.status}`);
   }
-  const web = launch(["exec", "vinext", "dev", "--port", String(webPort)], {
+  const web = launch(["exec", "vinext", "dev", "--host", "127.0.0.1", "--port", String(webPort)], {
     cwd: webDirectory,
     env: {
       NEXT_PUBLIC_SITE_URL: webOrigin,

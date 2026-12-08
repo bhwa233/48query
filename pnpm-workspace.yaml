@@ -18,6 +18,8 @@ overrides:
   'fflate@<0.7.5': 0.7.5
   'undici@>=7.0.0 <7.30.1': 7.30.1
   'fast-uri@>=3.0.0 <3.1.9': 3.1.9
+  'ws@>=8.0.0 <8.23.0': 8.23.0
+  'terser@>=5.0.0 <5.51.3': 5.51.3
 
 patchedDependencies:
   braces@3.0.3: patches/braces@3.0.3.patch
