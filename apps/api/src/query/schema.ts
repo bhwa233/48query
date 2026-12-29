@@ -201,3 +201,8 @@ export const queryImageTotal = sqliteTable("query_image_total", {
   id: integer("id").primaryKey(),
   images: integer("images").notNull(),
 });
+
+export const queryCacheVersion = sqliteTable("query_cache_version", {
+  id: integer("id").primaryKey(),
+  revision: integer("revision").notNull(),
+});

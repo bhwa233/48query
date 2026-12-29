@@ -234,11 +234,17 @@ try {
   const runOptions = value => ({ ...post(value), headers: { "Content-Type": "application/json", "X-Ingest-Key": "test-ingest-key" } });
   await request(origin, "/api/query/ingest/runs", 401, post(groupRun));
   await request(origin, "/api/query/ingest/runs", 200, runOptions(groupRun));
+  const version = async () => (await request(origin, "/api/query/cache-version")).json().data;
+  assert.equal(await version(), 0);
   const ingest = await request(origin, "/api/query/ingest/unit", 200, ingestOptions);
   assert.equal(ingest.json().data.messagesWritten, 2);
   assert.equal(ingest.response.headers.get("Cache-Control"), "no-store");
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  const committedVersion = await version();
+  assert.ok(committedVersion > 0, "A committed ingest must invalidate archive caches");
   const unchanged = await request(origin, "/api/query/ingest/unit", 200, ingestOptions);
   assert.equal(unchanged.response.headers.get("X-D1-Rows-Written"), "0", "Unchanged messages and attachments must not produce D1 row writes");
+  assert.equal(await version(), committedVersion, "An unchanged retry must preserve the cache version");
   // A response can be lost after commit. Concurrent retries must return the
   // committed result, while a different body cannot reuse the operation key.
   const replay = { ...ingestUnit, idempotencyKey: "smoke-replay-key" };

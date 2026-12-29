@@ -38,6 +38,19 @@ app.onError((error, c) => {
   console.error(JSON.stringify({ event: "query_failed", name: error.name, path: c.req.path, causes }));
   return c.json({ ok: false, error: { code: "internal_error", message: "Unexpected server error." } }, 500);
 });
+// Web asks for this small marker through the service binding. Do not cache
+// the current write second: more rows can still change under that version.
+app.openapi(createRoute({
+  method: "get", path: "/cache-version",
+  responses: {
+    200: { description: "Stable archive revision, or null during writes.", content: { "application/json": { schema: z.object({ ok: z.literal(true), data: z.number().nullable() }) } } },
+    503: unavailable,
+  },
+}), async c => {
+  c.header("Cache-Control", "no-store");
+  const row = await c.env.APP_DB!.prepare("SELECT CASE WHEN revision < unixepoch() THEN revision END AS version FROM query_cache_version WHERE id=1").first<{ version: number | null }>();
+  return c.json({ ok: true as const, data: row?.version ?? null }, 200);
+});
 app.route("/ingest", ingest);
 registerMeleeQuery(app);
 registerArchivePages(app);

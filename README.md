@@ -131,9 +131,9 @@ GitHub Actions 的 CI 负责检查。Web 和 API 通过 Cloudflare Workers Build
 
 - Web：更换 `apps/web/wrangler.jsonc` 中的 Worker 名称、HTTPS 站点 URL；需要 API 时填写公开的 API URL。`NEXT_PUBLIC_*` 是公开值，构建时用于浏览器，不能放密钥。运行 `pnpm deploy:web` 将校验、构建，再使用生成的 `dist/server/wrangler.json` 发布。
 - 无数据库 API：修改 `apps/api/wrangler.jsonc` 后，使用 `pnpm deploy:api`。
-- D1 API：创建新项目自己的 D1，在 `wrangler.d1.jsonc` 填入 ID，明确选择远程数据库并完成迁移后，使用 `pnpm deploy:api:db`。部署脚本不会自动执行远程迁移。
+- D1 API：创建新项目自己的 D1，在 `wrangler.d1.jsonc` 填入 ID，确认绑定及迁移权限后，由 Cloudflare Workers Builds 执行 `pnpm deploy:api:db`，先应用待执行的 D1 迁移，成功后发布 API。
 
-Workers Builds 的两个触发器均使用仓库 `bhwa233/48query`、生产分支 `main`、根目录 `/`。Web 构建命令为 `pnpm verify:deploy-config web && pnpm build:web`，部署命令为 `pnpm --filter @starter/web run deploy`；API 构建命令为 `pnpm verify:deploy-config api:db && pnpm build:api:db`，部署命令为 `pnpm deploy:api:db`。构建环境固定 `NODE_VERSION=24.22.0`、`PNPM_VERSION=12.14.0`，依赖从仓库根目录安装。可在各 Worker 的 Settings > Builds 查看配置和构建记录；数据库结构变更须先经授权应用远程迁移，自动部署命令不隐式迁移。新项目需要自行设置分支和发布授权，不继承本项目的触发器。
+Workers Builds 的两个触发器均使用仓库 `bhwa233/48query`、生产分支 `main`、根目录 `/`。Web 构建命令为 `pnpm verify:deploy-config web && pnpm build:web`，部署命令为 `pnpm --filter @starter/web run deploy`；API 构建命令为 `pnpm verify:deploy-config api:db && pnpm build:api:db`，部署命令为 `pnpm deploy:api:db`。构建环境固定 `NODE_VERSION=24.22.0`、`PNPM_VERSION=12.14.0`，依赖从仓库根目录安装。可在各 Worker 的 Settings > Builds 查看配置和构建记录；经授权推送到 main 后，Cloudflare 自动执行迁移。迁移失败会中止 API 发布，迁移应兼容仍在运行的旧版 API。新项目需要自行设置分支和发布授权，不继承本项目的触发器。
 
 生产网站为 <https://48.bhwa233.com/zh>。Web Wrangler 配置通过 `custom_domain` 绑定 `48.bhwa233.com`，构建时的站点 URL 同步用于 canonical 和 sitemap；API 的 CORS 允许该来源。发布域名配置时需部署 Web 和 D1 API（`pnpm deploy:web`、`pnpm deploy:api:db`），无需重新执行数据库迁移。
 

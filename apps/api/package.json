@@ -15,7 +15,7 @@
     "db:migrate:local": "wrangler d1 migrations apply APP_DB --config wrangler.d1.jsonc --local",
     "db:generate": "drizzle-kit generate",
     "deploy": "wrangler deploy",
-    "deploy:db": "wrangler deploy --config wrangler.d1.jsonc"
+    "deploy:db": "wrangler d1 migrations apply APP_DB --config wrangler.d1.jsonc --remote && wrangler deploy --config wrangler.d1.jsonc"
   },
   "dependencies": {
     "hono": "4.13.16",
