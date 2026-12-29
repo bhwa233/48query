@@ -176,3 +176,28 @@ export const queryCatalog = sqliteTable("query_catalog", {
   memberId: text("member_id").notNull(), id: text("id").notNull(), source: text("source").notNull(),
   rawJson: text("raw_json").notNull(), status: text("status").notNull(), updatedAt: text("updated_at").notNull(),
 }, table => [primaryKey({ columns: [table.memberId, table.id] }), index("query_catalog_pending").on(table.memberId, table.source, table.status, table.updatedAt)]);
+
+// Derived by migration 0016. Day totals and image pages include only members
+// in the directory; archive coverage also includes unattributed authors.
+export const queryMemberTotals = sqliteTable("query_member_totals", {
+  memberId: text("member_id").primaryKey(),
+  messages: integer("messages").notNull(),
+  replies: integer("replies").notNull(),
+});
+
+export const queryDayTotals = sqliteTable("query_day_totals", {
+  statDate: text("stat_date").primaryKey(),
+  messages: integer("messages").notNull(),
+});
+
+export const queryLatestImages = sqliteTable("query_latest_images", {
+  imageId: text("image_id").primaryKey(),
+  messageId: text("message_id").notNull(),
+  occurredAt: text("occurred_at").notNull(),
+  position: integer("position").notNull(),
+}, table => [index("query_latest_images_order").on(sql`occurred_at DESC`, sql`message_id DESC`, table.position, table.imageId)]);
+
+export const queryImageTotal = sqliteTable("query_image_total", {
+  id: integer("id").primaryKey(),
+  images: integer("images").notNull(),
+});

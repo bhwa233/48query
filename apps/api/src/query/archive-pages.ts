@@ -18,8 +18,19 @@ type Row = Record<string, unknown>;
 const joins = "query_messages q JOIN query_members m ON m.id = q.member_id LEFT JOIN query_members owner ON owner.id = q.room_owner_id";
 
 // The existing cursor reader remains available to ingestion/legacy consumers.
-// These public views use bound parameters and native D1 batches so each page's
-// total and rows are read in one transaction, including an out-of-range page.
+// Each page and its clamped offset share one materialized total in a single
+// statement. Empty result sets have total zero even for out-of-range requests.
+const pageBounds = `bounds AS MATERIALIZED (
+  SELECT total, (MIN(?, MAX(1, (total + ? - 1) / ?)) - 1) * ? AS start FROM totals
+)`;
+function pageArgs({ page, pageSize }: { page: number; pageSize: number }) {
+  return [page, pageSize, pageSize, pageSize];
+}
+
+function unfiltered(input: Filter) {
+  return !input.memberId && !input.kind && !input.from && !input.to && !input.source && !input.q && !input.group && !input.team;
+}
+
 function scope(input: Filter) {
   const clauses = [publicMessageFilter];
   const values: (string | number)[] = [];
@@ -84,28 +95,51 @@ export function registerArchivePages(app: OpenAPIHono<AppEnv>) {
     const index = input.memberId ? "query_messages_public_author_time" : "query_messages_public_time";
     const base = `FROM query_messages q INDEXED BY ${index} JOIN query_members m ON m.id = q.member_id WHERE ${filter.where}`;
     const summary = summaryScope(input);
-    const count = summary ? `SELECT COALESCE(SUM(s.messages), 0) AS total FROM ${summaryJoin} WHERE ${summary.where}` : `SELECT COUNT(*) AS total FROM query_messages q JOIN query_members m ON m.id = q.member_id WHERE ${filter.where}`;
+    const global = unfiltered(input);
+    const count = global ? "SELECT COALESCE(SUM(messages), 0) AS total FROM query_day_totals"
+      : summary ? `SELECT COALESCE(SUM(s.messages), 0) AS total FROM ${summaryJoin} WHERE ${summary.where}`
+      : `SELECT COUNT(*) AS total FROM query_messages q JOIN query_members m ON m.id = q.member_id WHERE ${filter.where}`;
     const countValues = summary?.values ?? filter.values;
-    const result = await db.batch<Row>([
-      db.prepare(count).bind(...countValues),
-      db.prepare(`WITH page AS MATERIALIZED (SELECT q.id, q.occurred_at ${base} ORDER BY q.occurred_at DESC, q.id DESC LIMIT ? OFFSET (MIN(?, MAX(1, ((${count}) + ? - 1) / ?)) - 1) * ?) SELECT q.*, m.name AS member_name, owner.name AS room_owner_name FROM page JOIN query_messages q ON q.id = page.id JOIN query_members m ON m.id = q.member_id LEFT JOIN query_members owner ON owner.id = q.room_owner_id ORDER BY page.occurred_at DESC, page.id DESC`).bind(...filter.values, input.pageSize, input.page, ...countValues, input.pageSize, input.pageSize, input.pageSize),
-    ]);
-    const total = Number(result[0]!.results[0]?.total ?? 0);
-    const data = await readMessages(drizzle(db), result[1]!.results);
+    // Seek to the Beijing day containing the first row, then skip only the
+    // newer messages within that day. Keep the upper bound open for older days.
+    const deep = global && input.page > 1;
+    const seek = deep ? `, days AS (
+      SELECT stat_date, messages, SUM(messages) OVER (ORDER BY stat_date DESC) AS through FROM query_day_totals
+    ), anchor AS MATERIALIZED (
+      SELECT strftime('%Y-%m-%dT%H:%M:%fZ', stat_date, '+16 hours') AS until,
+        start - (through - messages) AS skip FROM days CROSS JOIN bounds
+      WHERE through > start AND through - messages <= start
+    )` : "";
+    const { results } = await db.prepare(`WITH totals AS MATERIALIZED (${count}), ${pageBounds}${seek},
+      page AS MATERIALIZED (SELECT q.id, q.occurred_at ${base}
+        ${deep ? "AND q.occurred_at < (SELECT until FROM anchor)" : ""}
+        ORDER BY q.occurred_at DESC, q.id DESC LIMIT ?
+        OFFSET ${deep ? "COALESCE((SELECT skip FROM anchor), 0)" : "(SELECT start FROM bounds)"})
+      SELECT q.*, m.name AS member_name, owner.name AS room_owner_name, (SELECT total FROM bounds) AS total
+      FROM page JOIN query_messages q ON q.id = page.id JOIN query_members m ON m.id = q.member_id
+      LEFT JOIN query_members owner ON owner.id = q.room_owner_id ORDER BY page.occurred_at DESC, page.id DESC`)
+      .bind(...countValues, ...pageArgs(input), ...filter.values, input.pageSize).all<Row>();
+    const total = Number(results[0]?.total ?? 0);
+    const data = await readMessages(drizzle(db), results);
     return c.json({ ok: true as const, data, pagination: pagination(input.page, input.pageSize, total) }, 200);
   });
 
   app.openapi(createRoute({ method: "get", path: "/image-pages", request: { query: pageQuery(120, 30) }, responses: { 200: { description: "Distinct image page; repeated attachments choose their newest matching message.", content: { "application/json": { schema: QueryImagePageSchema } } }, 400: failure, 503: failure } }), async c => {
     const input = c.req.valid("query"), db = c.env.APP_DB!, filter = imageScope(input);
-    const cte = `WITH ranked AS (SELECT link.image_id, link.message_id, link.position, ${filter.time} AS occurred_at,
+    // A date or author filter can change which parent wins. Only use the
+    // global index when every occurrence is eligible.
+    const global = unfiltered(input);
+    const source = global ? "query_latest_images" : "images";
+    const ranked = global ? "" : `ranked AS (SELECT link.image_id, link.message_id, link.position, ${filter.time} AS occurred_at,
       ROW_NUMBER() OVER (PARTITION BY link.image_id ORDER BY ${filter.time} DESC, ${filter.id} DESC, link.position) AS occurrence
-      FROM ${filter.from} WHERE ${filter.where}), images AS (SELECT * FROM ranked WHERE occurrence = 1)`;
-    const result = await db.batch<Row>([
-      db.prepare(`SELECT COUNT(DISTINCT link.image_id) AS total FROM ${filter.from} WHERE ${filter.where}`).bind(...filter.values),
-      db.prepare(`${cte} SELECT * FROM images ORDER BY occurred_at DESC, message_id DESC, position, image_id LIMIT ? OFFSET (MIN(?, MAX(1, ((SELECT COUNT(*) FROM images) + ? - 1) / ?)) - 1) * ?`).bind(...filter.values, input.pageSize, input.page, input.pageSize, input.pageSize, input.pageSize),
-    ]);
-    const total = Number(result[0]!.results[0]?.total ?? 0);
-    const ids = [...new Set(result[1]!.results.map(row => String(row.message_id)))];
+      FROM ${filter.from} WHERE ${filter.where}), images AS MATERIALIZED (SELECT * FROM ranked WHERE occurrence = 1),`;
+    const count = global ? "SELECT images AS total FROM query_image_total WHERE id=1" : "SELECT COUNT(*) AS total FROM images";
+    const { results } = await db.prepare(`WITH ${ranked} totals AS MATERIALIZED (${count}), ${pageBounds}
+      SELECT image_id, message_id, (SELECT total FROM bounds) AS total FROM ${source}
+      ORDER BY occurred_at DESC, message_id DESC, position, image_id LIMIT ? OFFSET (SELECT start FROM bounds)`)
+      .bind(...filter.values, ...pageArgs(input), input.pageSize).all<Row>();
+    const total = Number(results[0]?.total ?? 0);
+    const ids = [...new Set(results.map(row => String(row.message_id)))];
     const orm = drizzle(db);
     const messages = new Map<string, Awaited<ReturnType<typeof readMessages>>[number]>();
     // D1 permits 100 bound parameters per statement. A 120-image page can span
@@ -115,7 +149,7 @@ export function registerArchivePages(app: OpenAPIHono<AppEnv>) {
       const rows = await orm.all<Row>(sql`SELECT q.*, m.name AS member_name, owner.name AS room_owner_name FROM query_messages q JOIN query_members m ON m.id = q.member_id LEFT JOIN query_members owner ON owner.id = q.room_owner_id WHERE q.id IN (${sql.join(batch.map(id => sql`${id}`), sql`, `)})`);
       for (const message of await readMessages(orm, rows)) messages.set(message.id, message);
     }
-    const data = result[1]!.results.flatMap(row => {
+    const data = results.flatMap(row => {
       const message = messages.get(String(row.message_id)), image = message?.images.find(item => item.id === row.image_id);
       return message && image ? [{ image, message }] : [];
     });
@@ -124,11 +158,15 @@ export function registerArchivePages(app: OpenAPIHono<AppEnv>) {
 
   app.openapi(createRoute({ method: "get", path: "/content-summary", request: { query: totalsQuery }, responses: { 200: { description: "Message and distinct-image totals for the selected content filters.", content: { "application/json": { schema: QueryContentTotalsSchema } } }, 400: failure, 503: failure } }), async c => {
     const input = c.req.valid("query"), db = c.env.APP_DB!, filter = scope(input), summary = summaryScope(input);
-    const counts = summary
+    const counts = unfiltered(input)
+      ? db.prepare("SELECT COALESCE(SUM(s.messages), 0) AS messages, COUNT(*) AS members, COALESCE(SUM(s.replies), 0) AS replies FROM query_member_totals s JOIN query_members m ON m.id=s.member_id")
+      : summary
       ? db.prepare(`SELECT COALESCE(SUM(s.messages), 0) AS messages, COUNT(DISTINCT s.member_id) AS members, COALESCE(SUM(CASE WHEN s.kind = 'reply' THEN s.messages ELSE 0 END), 0) AS replies FROM ${summaryJoin} WHERE ${summary.where}`).bind(...summary.values)
       : db.prepare(`SELECT COUNT(*) AS messages, COUNT(DISTINCT q.member_id) AS members, COALESCE(SUM(q.kind = 'reply'), 0) AS replies FROM ${joins} WHERE ${filter.where}`).bind(...filter.values);
     const pictures = imageScope(input);
-    const [result, images] = await db.batch<Row>([counts, db.prepare(`SELECT COUNT(DISTINCT link.image_id) AS images FROM ${pictures.from} WHERE ${pictures.where}`).bind(...pictures.values)]);
+    const imageCount = unfiltered(input) ? db.prepare("SELECT images FROM query_image_total WHERE id=1")
+      : db.prepare(`SELECT COUNT(DISTINCT link.image_id) AS images FROM ${pictures.from} WHERE ${pictures.where}`).bind(...pictures.values);
+    const [result, images] = await db.batch<Row>([counts, imageCount]);
     const row = result!.results[0];
     return c.json({ ok: true as const, data: { messages: Number(row?.messages ?? 0), members: Number(row?.members ?? 0), replies: Number(row?.replies ?? 0), images: Number(images!.results[0]?.images ?? 0) } }, 200);
   });
@@ -138,7 +176,9 @@ export function registerArchivePages(app: OpenAPIHono<AppEnv>) {
     const asOf = input.to ?? new Date(Date.now() + 8 * 3600_000 - 86400_000).toISOString().slice(0, 10);
     const all = scope({ ...input, to: asOf });
     const summaryAll = summaryScope({ ...input, to: asOf });
-    const yearsQuery = summaryAll
+    const yearsQuery = unfiltered({ ...input, to: undefined })
+      ? db.prepare("SELECT DISTINCT CAST(substr(stat_date, 1, 4) AS INTEGER) AS year FROM query_day_totals WHERE stat_date <= ? ORDER BY year DESC").bind(asOf)
+      : summaryAll
       ? db.prepare(`SELECT DISTINCT CAST(substr(s.stat_date, 1, 4) AS INTEGER) AS year FROM ${summaryJoin} WHERE ${summaryAll.where} ORDER BY year DESC`).bind(...summaryAll.values)
       : db.prepare(`SELECT DISTINCT CAST(strftime('%Y', q.occurred_at, '+8 hours') AS INTEGER) AS year FROM ${joins} WHERE ${all.where} ORDER BY year DESC`).bind(...all.values);
     const years = (await yearsQuery.all<{ year: number }>()).results.map(row => row.year);

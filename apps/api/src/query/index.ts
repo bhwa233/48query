@@ -57,9 +57,11 @@ async function sourceStates(db: Database, memberId: string): Promise<SourceSync[
 async function coverage(db: Database) {
   const [row] = await db.all<Row>(sql`SELECT
     (SELECT COUNT(*) FROM query_members WHERE status = 'active') AS total_members,
-    COUNT(DISTINCT member_id) AS members_covered, MIN(stat_date) AS earliest_date, MAX(stat_date) AS latest_date,
+    COUNT(*) AS members_covered,
+    (SELECT MIN(stat_date) FROM query_member_day_counts) AS earliest_date,
+    (SELECT MAX(stat_date) FROM query_member_day_counts) AS latest_date,
     (SELECT completed_at FROM query_batches WHERE completed_at IS NOT NULL ORDER BY completed_at DESC LIMIT 1) AS last_batch_completed_at
-    FROM query_member_day_counts`);
+    FROM query_member_totals`);
   const covered = Number(row?.members_covered ?? 0);
   // Non-empty samples prove coverage, not complete history or account access.
   return { status: covered > 0 ? "partial" as const : "unavailable" as const, earliestDate: typeof row?.earliest_date === "string" ? row.earliest_date : null, latestDate: typeof row?.latest_date === "string" ? row.latest_date : null, membersCovered: covered, totalMembers: Number(row?.total_members ?? 0), lastBatchCompletedAt: typeof row?.last_batch_completed_at === "string" ? row.last_batch_completed_at : null };

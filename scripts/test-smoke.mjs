@@ -460,6 +460,21 @@ try {
     { id: "page-c", memberId: "page-member", senderId: "page-member", type: "TEXT", text: "calendar third", occurredAt: "2024-02-28T16:00:00.000Z", images: [pageImage("d")] },
   ];
   await request(origin, "/api/query/ingest/unit", 200, { ...ingestOptions, body: JSON.stringify({ ...ingestUnit, batchId: "page-batch", member: { id: "page-member", name: "Calendar Member", groupName: "Calendar" }, messages: pageMessages, recordings: [] }) });
+  // Compare the precomputed unfiltered path to the matching archive. All
+  // fixtures here fit in one page, including the repeated cross-day picture.
+  const archive = (await request(origin, "/api/query/message-pages?pageSize=100")).json();
+  const totals = (await request(origin, "/api/query/content-summary")).json().data;
+  assert.equal(archive.data.length, totals.messages);
+  const archiveImages = (await request(origin, "/api/query/image-pages?pageSize=120")).json();
+  assert.equal(archiveImages.data.length, totals.images);
+  assert.equal(archiveImages.data.find(entry => entry.image.id === "page-a").message.id, "page-b");
+  const older = (await request(origin, "/api/query/image-pages?to=2024-02-28&pageSize=120")).json();
+  assert.equal(older.data.find(entry => entry.image.id === "page-a").message.id, "page-a");
+  for (const page of [2, 3, 999]) {
+    const deep = (await request(origin, `/api/query/message-pages?pageSize=2&page=${page}`)).json();
+    const offset = (Math.min(page, Math.ceil(totals.messages / 2)) - 1) * 2;
+    assert.deepEqual(deep.data, archive.data.slice(offset, offset + 2));
+  }
   const pageQuery = "/api/query/message-pages?memberId=page-member&pageSize=2";
   const direct = (await request(origin, `${pageQuery}&page=2`)).json();
   assert.deepEqual(direct.data.map(message => message.id), ["page-a"]);
