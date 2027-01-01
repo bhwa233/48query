@@ -7,6 +7,7 @@ export default async function GlobalNotFound() {
     (await headers()).get("x-next-intl-locale") === "zh" ? "zh" : "en";
   return (
     <LocaleLayout params={Promise.resolve({ locale })}>
+      <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
       <NotFound />
     </LocaleLayout>
   );

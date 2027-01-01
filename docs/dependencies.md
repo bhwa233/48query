@@ -6,6 +6,8 @@ Node 与 `@types/node` 均固定在 24 系列；pnpm 保留 12 系列。Drizzle 
 
 ## 安全修复
 
+2027-01-01 更新了 [Vite 8.3.7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7) 和 [Hono 4.13.26](https://github.com/advisories/GHSA-fchq-xxfc-3c5m)。锁文件中的 [semver](https://github.com/advisories/GHSA-rfgr-cjwv-66j6) 升至 7.8.6。沿用现有的 pnpm overrides，将 Hono 4 和 [ws 8](https://github.com/advisories/GHSA-25qv-j4h4-x525) 的旧间接依赖分别统一到 4.13.26 和 8.23.4。原有审计规则和 braces 补丁保持不变。
+
 2026-11-30：将 Hono 从 4.13.13 升至 4.13.16、Next.js 从 16.4.2 升至 16.4.5，处理远程 CI 审计报告的 12 条公告。Hono 同时通过 `hono@<4.13.16` override 统一共享包自动安装的旧 peer 版本，避免只升级 API 后锁文件仍残留 4.13.13。保持现有 React、Vinext 与 Cloudflare 工具组版本；不增加审计忽略项。
 
 修复范围见 [Hono 安全公告](https://github.com/advisories/GHSA-4m76-xfj5-7975)与 [Next.js 安全发布](https://nextjs.org/blog/november-2026-security-release)。

@@ -162,7 +162,7 @@ test("dashboard search and archive navigation work", async ({ page }) => {
   await page.getByRole("option", { name: "全部团体", exact: true }).click();
   await page.getByRole("textbox", { name: "搜索姓名或拼音" }).fill("syntheticmember");
   await expect(page.getByRole("link", { name: /对照成员/ })).toHaveCount(0);
-  await page.getByRole("link", { name: /验证成员/ }).first().click();
+  await page.getByRole("link", { name: /^验证成员/ }).click();
   await expect(page).toHaveURL(/\/zh\/members\/e2e-member$/);
   await expect(page.getByRole("region", { name: "统计概览", exact: true })).toBeVisible({ timeout: 15000 });
   await page.getByRole("link", { name: "消息", exact: true }).click();
@@ -338,10 +338,15 @@ test("rankings sort columns and change metric, period and scope while preserving
       recordings: [], totalMembers: 3, membersCovered: 3, errorCount: 0 },
   });
   expect(seed.ok(), await seed.text()).toBe(true);
-  // The seed changes local D1 after the first request; bypass its public HTTP
-  // cache and wait for the hydrated result before opening a Radix menu.
-  await page.route("**/api/query/rankings?*", route => route.continue());
+  // The Worker can cache the previous archive revision for 60 seconds.
+  // Keep the real same-origin queries, using fresh keys for the new fixture.
+  await page.route(url => ["/api/query/rankings", "/api/query/members"].includes(url.pathname), route => {
+    const url = new URL(route.request().url());
+    url.searchParams.set("_fixture", "e2e-sort");
+    return route.continue({ url: url.href });
+  });
   await page.reload();
+  await expect(list.getByRole("link")).toHaveCount(3);
   await expect(list.getByRole("link").last()).toHaveText(/缺少粉丝数据成员/);
   await ranking.getByRole("combobox", { name: "排序列", exact: true }).click();
   await page.getByRole("option", { name: "粉丝数", exact: true }).click();
@@ -470,7 +475,8 @@ test("member pages restore numbered tabs, day filters and independent scroll pos
   await expect(cards).toHaveCount(30);
   expect(new URL(page.url()).searchParams.has("from")).toBe(false);
   await page.getByRole("link", { name: "成员", exact: true }).click();
-  await page.getByRole("link", { name: /验证成员/ }).first().click();
+  await page.getByRole("link", { name: /^验证成员/ }).click();
+  await expect(page).toHaveURL(/\/zh\/members\/e2e-member$/);
   await expect(page.getByRole("heading", { level: 1, name: "验证成员" })).toBeVisible();
   await expect(rows).toHaveCount(3);
   await expect(page.getByText("分页消息001", { exact: true })).toHaveCount(0);
